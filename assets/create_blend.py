@@ -12,6 +12,13 @@ scene.unit_settings.scale_length = 1
 scene.render.fps = 30
 bpy.ops.import_scene.gltf(filepath=source, disable_bone_shape=True)
 
+# Clean up any auxiliary glTF_not_exported collection/objects created by Blender's glTF importer
+for col in list(bpy.data.collections):
+    if 'glTF_not_exported' in col.name:
+        for obj in list(col.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.collections.remove(col)
+
 meshes = [o for o in scene.objects if o.type == 'MESH']
 if not meshes:
     raise RuntimeError('El archivo no contiene geometria 3D.')
@@ -33,6 +40,12 @@ if troquel.data.shape_keys is not None:
 troquel.name = 'Troquel_Malla_Unica'
 rig.name = 'Esqueleto_Plegado'
 
+# Enable Dual Quaternion skinning (Preserve Volume) on the Armature modifier so welded 50/50 fold
+# hinges bend into smooth, continuous, unbroken cardboard corners without pinching or tearing!
+for mod in troquel.modifiers:
+    if mod.type == 'ARMATURE':
+        mod.use_deform_preserve_volume = True
+
 cycle = next((a for a in bpy.data.actions if a.name.startswith('02_')), None)
 if cycle is None and bpy.data.actions:
     cycle = bpy.data.actions[0]
@@ -42,10 +55,11 @@ if cycle is not None:
     for track in rig.animation_data.nla_tracks:
         track.mute = True
     rig.animation_data.action = cycle
-    # Blender 4.4 / 5.x slotted actions support (safe fallback for Blender 3.x / 4.0-4.3)
+    # Blender 4.4 / 5.x (including 5.3+) slotted actions support
     if hasattr(rig.animation_data, 'action_slot') and getattr(cycle, 'slots', None):
         if len(cycle.slots) > 0:
-            rig.animation_data.action_slot = cycle.slots[0]
+            slot = next((s for s in cycle.slots if getattr(s, 'target_id_type', '') == 'OBJECT'), cycle.slots[0])
+            rig.animation_data.action_slot = slot
 
 # Bound every animation sample so the camera frames both the flat and folded box cleanly.
 points = []
@@ -87,6 +101,8 @@ for material, name in zip(materials, ['Exterior', 'Interior', 'Espesor']):
     troquel.data.materials.append(material)
 for poly, index in zip(troquel.data.polygons, indices):
     poly.material_index = index
+    # Smooth shading on continuous exterior/interior cardboard skins; crisp flat shading on cut edges
+    poly.use_smooth = (index != 2)
 
 # Supply a white fallback for material preview spheres while keeping vertex AO colors on geometry.
 color_layer = troquel.data.color_attributes.get('Color')

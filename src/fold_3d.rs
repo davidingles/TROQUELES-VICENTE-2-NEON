@@ -1986,8 +1986,9 @@ pub fn export_animated_glb(
 
     let eff_thickness = thickness_mm.clamp(0.2, 12.0);
     let half_t = eff_thickness * 0.5;
-    let crush_depth = 0.72_f64;
-    let crease_w = (eff_thickness * 1.25).max(0.8);
+    let crush_depth = eff_opts.crease_depth.unwrap_or(0.72).clamp(0.0, 0.94);
+    let crease_w_scale = eff_opts.crease_width_scale.unwrap_or(1.25).clamp(0.2, 3.5);
+    let crease_w = (eff_thickness * crease_w_scale).max(0.4);
     let flute_aspect = if eff_thickness >= 5.5 {
         4.737_f64
     } else {
@@ -2033,6 +2034,17 @@ pub fn export_animated_glb(
     };
 
     // 3 primitive buckets on the single SkinnedMesh: 0 = Exterior, 1 = Interior, 2 = Canto_Corrugado
+    // Indexed & vertex-welded by (quantized pos, joints, weights) so every fold hinge is ONE continuous
+    // indivisible welded skin while cut slits between separate flaps stay cleanly separated!
+    #[derive(Hash, PartialEq, Eq)]
+    struct WeldKey {
+        px: i64,
+        py: i64,
+        pz: i64,
+        joints: [u16; 4],
+        wq: [u16; 4],
+    }
+
     #[derive(Default)]
     struct PrimBuf {
         pos: Vec<[f32; 3]>,
@@ -2041,6 +2053,8 @@ pub fn export_animated_glb(
         col: Vec<[f32; 4]>,
         joints: Vec<[u16; 4]>,
         weights: Vec<[f32; 4]>,
+        indices: Vec<u32>,
+        weld: std::collections::HashMap<WeldKey, u32>,
     }
     impl PrimBuf {
         fn push_vert(
@@ -2049,15 +2063,40 @@ pub fn export_animated_glb(
             norm: [f32; 3],
             uv: [f32; 2],
             shade: f32,
-            joint_idx: u16,
+            joints: [u16; 4],
+            weights: [f32; 4],
+            weld_enabled: bool,
         ) {
+            if weld_enabled {
+                let key = WeldKey {
+                    px: (pos[0] as f64 * 100_000.0).round() as i64,
+                    py: (pos[1] as f64 * 100_000.0).round() as i64,
+                    pz: (pos[2] as f64 * 100_000.0).round() as i64,
+                    joints,
+                    wq: [
+                        (weights[0].clamp(0.0, 1.0) * 1000.0).round() as u16,
+                        (weights[1].clamp(0.0, 1.0) * 1000.0).round() as u16,
+                        (weights[2].clamp(0.0, 1.0) * 1000.0).round() as u16,
+                        (weights[3].clamp(0.0, 1.0) * 1000.0).round() as u16,
+                    ],
+                };
+                if let Some(&existing) = self.weld.get(&key) {
+                    self.indices.push(existing);
+                    return;
+                }
+                let idx = self.pos.len() as u32;
+                self.weld.insert(key, idx);
+                self.indices.push(idx);
+            } else {
+                self.indices.push(self.pos.len() as u32);
+            }
             self.pos.push(pos);
             self.norm.push(norm);
             self.uv.push(uv);
             let s = shade.clamp(0.4, 1.0);
             self.col.push([s, s, s, 1.0]);
-            self.joints.push([joint_idx, 0, 0, 0]);
-            self.weights.push([1.0, 0.0, 0.0, 0.0]);
+            self.joints.push(joints);
+            self.weights.push(weights);
         }
     }
 
@@ -2066,8 +2105,10 @@ pub fn export_animated_glb(
     let mut prim_edge = PrimBuf::default();
 
     let step_ratios = [0.18_f64, 0.42, 0.72, 1.0];
+    let skin_blend_w = (crease_w * 0.45).max(0.35);
 
     // Build FLAT BIND-POSE geometry (centered around origin_cad) with symmetrical crease crushing
+    // and smooth dual-bone skinning across every fold hinge so the outer & inner skins NEVER tear!
     for face in &planar.faces {
         let tris_2d = triangulate_ccw(&face.polygon);
         if tris_2d.is_empty() {
@@ -2075,7 +2116,7 @@ pub fn export_animated_glb(
         }
         let joint_idx = (1 + face.id) as u16; // Joint 0 = Root_Apoyo, Joint 1+f = Panel_f
 
-        let face_hinges: Vec<FaceHingeData> = planar
+        let face_hinge_pairs: Vec<(FaceHingeData, u16)> = planar
             .hinges
             .iter()
             .filter(|h| h.face_a == face.id || h.face_b == face.id)
@@ -2094,16 +2135,68 @@ pub fn export_animated_glb(
                     nx = -nx;
                     ny = -ny;
                 }
-                Some(FaceHingeData {
-                    p1: h.p1,
-                    len,
-                    tx,
-                    ty,
-                    nx,
-                    ny,
-                })
+                let other_fid = if h.face_a == face.id { h.face_b } else { h.face_a };
+                Some((
+                    FaceHingeData {
+                        p1: h.p1,
+                        len,
+                        tx,
+                        ty,
+                        nx,
+                        ny,
+                    },
+                    (1 + other_fid) as u16,
+                ))
             })
             .collect();
+        let face_hinges: Vec<FaceHingeData> = face_hinge_pairs.iter().map(|&(hd, _)| hd).collect();
+
+        // Smooth canonical bone-weight blending across fold hinges:
+        // Right on a hinge (d_perp = 0) both adjacent panels compute the EXACT same 50%/50% sorted weights!
+        let eval_skin = |p: Vec2| -> ([u16; 4], [f32; 4]) {
+            let mut pairs: Vec<(u16, f64)> = Vec::with_capacity(4);
+            let mut own_w = 1.0_f64;
+            for &(hd, other_j) in &face_hinge_pairs {
+                let d_perp = (p.x - hd.p1.x) * hd.nx + (p.y - hd.p1.y) * hd.ny;
+                if d_perp < -0.25 || d_perp >= skin_blend_w {
+                    continue;
+                }
+                let along = (p.x - hd.p1.x) * hd.tx + (p.y - hd.p1.y) * hd.ty;
+                if along < -0.35 || along > hd.len + 0.35 {
+                    continue;
+                }
+                let s = (d_perp.max(0.0) / skin_blend_w).clamp(0.0, 1.0);
+                let smooth = s * s * (3.0 - 2.0 * s);
+                let nw = 0.5 * (1.0 - smooth);
+                if nw > 1e-4 {
+                    own_w = (own_w - nw).max(0.15);
+                    if let Some(slot) = pairs.iter_mut().find(|(j, _)| *j == other_j) {
+                        slot.1 += nw;
+                    } else {
+                        pairs.push((other_j, nw));
+                    }
+                }
+            }
+            if let Some(slot) = pairs.iter_mut().find(|(j, _)| *j == joint_idx) {
+                slot.1 += own_w;
+            } else {
+                pairs.push((joint_idx, own_w));
+            }
+            // Keep top 4 by weight, then sort canonically by joint_idx so both sides of a hinge match bit-for-bit!
+            if pairs.len() > 4 {
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                pairs.truncate(4);
+            }
+            pairs.sort_by_key(|&(j, _)| j);
+            let sum: f64 = pairs.iter().map(|&(_, w)| w).sum::<f64>().max(1e-9);
+            let mut j_out = [0u16; 4];
+            let mut w_out = [0.0_f32; 4];
+            for (k, &(j, w)) in pairs.iter().enumerate() {
+                j_out[k] = j;
+                w_out[k] = (w / sum) as f32;
+            }
+            (j_out, w_out)
+        };
 
         let mut sub_polys: Vec<Vec<Vec2>> = tris_2d
             .into_iter()
@@ -2129,7 +2222,7 @@ pub fn export_animated_glb(
             }
         }
 
-        let eval_bind = |p: Vec2| -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 2], f32) {
+        let eval_bind = |p: Vec2| -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 2], f32, [u16; 4], [f32; 4]) {
             let (scale_z, gx, gy, shade) =
                 evaluate_crease_crush_field(p, &face_hinges, crease_w, crush_depth);
             let z_top = half_t * scale_z;
@@ -2143,7 +2236,8 @@ pub fn export_animated_glb(
             let nt_g = cad_vec_to_gltf(nt_c, 1.0);
             let nb_g = cad_vec_to_gltf(nb_c, 1.0);
             let uv = compute_uv(p);
-            (top_g, bot_g, nt_g, nb_g, uv, shade as f32)
+            let (j, w) = eval_skin(p);
+            (top_g, bot_g, nt_g, nb_g, uv, shade as f32, j, w)
         };
 
         for poly in &sub_polys {
@@ -2155,24 +2249,36 @@ pub fn export_animated_glb(
             for i in 1..verts.len() - 1 {
                 let v1 = verts[i];
                 let v2 = verts[i + 1];
-                // Interior (top +Z_cad -> +Y_gltf)
-                prim_int.push_vert(v0.0, v0.2, v0.4, v0.5, joint_idx);
-                prim_int.push_vert(v1.0, v1.2, v1.4, v1.5, joint_idx);
-                prim_int.push_vert(v2.0, v2.2, v2.4, v2.5, joint_idx);
-                // Exterior (bottom -Z_cad -> -Y_gltf, reversed winding)
-                prim_ext.push_vert(v0.1, v0.3, v0.4, v0.5, joint_idx);
-                prim_ext.push_vert(v2.1, v2.3, v2.4, v2.5, joint_idx);
-                prim_ext.push_vert(v1.1, v1.3, v1.4, v1.5, joint_idx);
+                // Interior (top +Z_cad -> +Y_gltf) — welded seamlessly across all fold hinges
+                prim_int.push_vert(v0.0, v0.2, v0.4, v0.5, v0.6, v0.7, true);
+                prim_int.push_vert(v1.0, v1.2, v1.4, v1.5, v1.6, v1.7, true);
+                prim_int.push_vert(v2.0, v2.2, v2.4, v2.5, v2.6, v2.7, true);
+                // Exterior (bottom -Z_cad -> -Y_gltf, reversed winding) — welded seamlessly across all fold hinges
+                prim_ext.push_vert(v0.1, v0.3, v0.4, v0.5, v0.6, v0.7, true);
+                prim_ext.push_vert(v2.1, v2.3, v2.4, v2.5, v2.6, v2.7, true);
+                prim_ext.push_vert(v1.1, v1.3, v1.4, v1.5, v1.6, v1.7, true);
             }
         }
 
-        // Corrugated cardboard thickness walls (vertical Y flute UVs)
+        // Corrugated cardboard thickness walls ONLY on real cut edges & cut holes/islands
+        // (NEVER on fold hinges — fold hinges stay 100% continuous and unbroken!).
         let m = face.polygon.len();
         for i in 0..m {
             let a = face.polygon[i];
             let b = face.polygon[(i + 1) % m];
             let seg_len = a.dist(b);
             if seg_len < 1e-4 {
+                continue;
+            }
+            let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            let is_hinge_edge = face_hinges.iter().any(|hd| {
+                let dm = ((mid.x - hd.p1.x) * hd.nx + (mid.y - hd.p1.y) * hd.ny).abs();
+                let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                let along_m = (mid.x - hd.p1.x) * hd.tx + (mid.y - hd.p1.y) * hd.ty;
+                dm <= 0.35 && da <= 0.35 && db <= 0.35 && along_m >= -0.35 && along_m <= hd.len + 0.35
+            });
+            if is_hinge_edge {
                 continue;
             }
             let min_dist_hinge = face_hinges
@@ -2195,19 +2301,19 @@ pub fn export_animated_glb(
                 let f1 = ((k + 1) as f64) / (num_sub as f64);
                 let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
                 let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
-                let (t0, b0, _, _, _, sh0) = eval_bind(p0);
-                let (t1, b1, _, _, _, sh1) = eval_bind(p1);
+                let (t0, b0, _, _, _, sh0, j0, w0) = eval_bind(p0);
+                let (t1, b1, _, _, _, sh1, j1, w1) = eval_bind(p1);
                 let u0 = ((p0.x - global_min_x) / flute_wave_span_mm) as f32;
                 let u1 = ((p1.x - global_min_x) / flute_wave_span_mm) as f32;
                 let v_bot = 0.04_f32;
                 let v_top = 0.96_f32;
-                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, joint_idx);
-                prim_edge.push_vert(b0, edge_n_g, [u0, v_bot], sh0, joint_idx);
-                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, joint_idx);
+                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
+                prim_edge.push_vert(b0, edge_n_g, [u0, v_bot], sh0, j0, w0, false);
+                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
 
-                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, joint_idx);
-                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, joint_idx);
-                prim_edge.push_vert(t1, edge_n_g, [u1, v_top], sh1, joint_idx);
+                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
+                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
+                prim_edge.push_vert(t1, edge_n_g, [u1, v_top], sh1, j1, w1, false);
             }
         }
     }
@@ -2413,10 +2519,30 @@ pub fn export_animated_glb(
         acc_idx
     };
 
-    // Write mesh primitives (0: Exterior, 1: Interior, 2: Canto_Corrugado)
+    let push_u32_indices_accessor = |bin: &mut Vec<u8>,
+                                     bvs: &mut Vec<serde_json::Value>,
+                                     accs: &mut Vec<serde_json::Value>,
+                                     vals: &[u32]|
+     -> usize {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let bv = push_raw_bv(bin, bvs, &raw, Some(34963));
+        let acc_idx = accs.len();
+        accs.push(serde_json::json!({
+            "bufferView": bv,
+            "componentType": 5125,
+            "count": vals.len(),
+            "type": "SCALAR",
+        }));
+        acc_idx
+    };
+
+    // Write indexed, vertex-welded mesh primitives (0: Exterior, 1: Interior, 2: Canto_Corrugado)
     let mut primitives: Vec<serde_json::Value> = Vec::new();
     for (mat_idx, prim) in [(0usize, &prim_ext), (1usize, &prim_int), (2usize, &prim_edge)] {
-        if prim.pos.is_empty() {
+        if prim.pos.is_empty() || prim.indices.is_empty() {
             continue;
         }
         let pos_acc = push_vec3_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.pos, Some(34962), true);
@@ -2425,6 +2551,7 @@ pub fn export_animated_glb(
         let col_acc = push_vec4_f32_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.col, Some(34962));
         let j_acc = push_vec4_u16_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.joints, Some(34962));
         let w_acc = push_vec4_f32_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.weights, Some(34962));
+        let idx_acc = push_u32_indices_accessor(&mut bin, &mut buffer_views, &mut accessors, &prim.indices);
         primitives.push(serde_json::json!({
             "attributes": {
                 "POSITION": pos_acc,
@@ -2434,6 +2561,7 @@ pub fn export_animated_glb(
                 "JOINTS_0": j_acc,
                 "WEIGHTS_0": w_acc,
             },
+            "indices": idx_acc,
             "material": mat_idx,
         }));
     }

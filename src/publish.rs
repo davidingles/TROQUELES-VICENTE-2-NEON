@@ -704,7 +704,7 @@ mod tests {
         let glb = export_animated_glb(
             &graph,
             3.0,
-            BoardMaterial::WhiteKraft,
+            BoardMaterial::KraftKraft,
             FoldOptions::default(),
             1.0,
             None,
@@ -713,8 +713,97 @@ mod tests {
         let dest = out_dir.join("test_box.blend");
         let res = create_blend_file(&glb, &dest);
         let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-        let _ = fs::remove_dir_all(&out_dir);
         res.expect("Blender debe generar un .blend válido desde el GLB animado");
         assert!(size > 50_000, "El archivo .blend debe contener malla + rig + texturas empaquetadas (size={size})");
+
+        // Verify inside real Blender 5.3+: skeleton deformation across frames, welded fold hinges,
+        // Dual Quaternion Preserve Volume, packed textures, and zero glTF_not_exported junk!
+        let dump_dir = std::env::var_os("BLEND_DUMP_DIR")
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let audit_py = r#"
+import bpy, sys, os
+from mathutils import Vector
+
+dump_dir = sys.argv[sys.argv.index('--') + 1]
+scene = bpy.context.scene
+troquel = bpy.data.objects['Troquel_Malla_Unica']
+rig = bpy.data.objects['Esqueleto_Plegado']
+
+# 1. No glTF_not_exported leftovers
+assert not any('glTF_not_exported' in c.name for c in bpy.data.collections), 'glTF_not_exported leaked!'
+
+# 2. Armature modifier with Dual Quaternion Preserve Volume enabled
+arm_mods = [m for m in troquel.modifiers if m.type == 'ARMATURE']
+assert len(arm_mods) == 1 and arm_mods[0].object == rig, 'Missing Armature modifier!'
+assert arm_mods[0].use_deform_preserve_volume, 'Preserve Volume (Dual Quaternion) must be enabled!'
+
+# 3. Welded dual-bone vertices along fold hinges (shared by >= 2 vertex groups!)
+dual_verts = [v for v in troquel.data.vertices if len([g for g in v.groups if g.weight > 0.05]) >= 2]
+assert len(dual_verts) >= 4, f'Expected welded dual-bone hinge vertices, found {len(dual_verts)}'
+
+# 4. Verify animation actually folds from flat (frame 0) to 90 deg (frame 120) and back to flat (frame 270)
+def eval_z_span(frame):
+    scene.frame_set(frame)
+    deps = bpy.context.evaluated_depsgraph_get()
+    obj_eval = troquel.evaluated_get(deps)
+    me = obj_eval.to_mesh()
+    zs = [(obj_eval.matrix_world @ v.co).z for v in me.vertices]
+    obj_eval.to_mesh_clear()
+    return max(zs) - min(zs)
+
+z0 = eval_z_span(0)
+z120 = eval_z_span(120)
+z270 = eval_z_span(270)
+print(f'AUDIT_Z_SPANS f0={z0:.5f} f120={z120:.5f} f270={z270:.5f} dual_verts={len(dual_verts)} images={len(bpy.data.images)}')
+assert z0 < 0.006, f'Frame 0 should be flat, got z_span={z0}'
+assert z120 > 0.025, f'Frame 120 should be folded 90 deg, got z_span={z120}'
+assert z270 < 0.006, f'Frame 270 should be flat again, got z_span={z270}'
+
+# 5. All images packed
+assert len(bpy.data.images) >= 1, 'Expected packed corrugated texture!'
+for img in bpy.data.images:
+    assert img.packed_file is not None, f'Image {img.name} is not packed!'
+
+if dump_dir:
+    os.makedirs(dump_dir, exist_ok=True)
+    scene.frame_set(120)
+    # Close-up camera aimed right at the folded 90-degree crease corner
+    cam = scene.camera
+    cam.data.type = 'PERSP'
+    cam.data.lens = 65.0
+    target = Vector((0.0, -0.04, 0.004))
+    cam.location = target + Vector((0.045, -0.055, 0.032))
+    cam.rotation_euler = (target - cam.location).to_track_quat('-Z', 'Y').to_euler()
+    scene.render.engine = 'CYCLES'
+    scene.cycles.device = 'CPU'
+    scene.cycles.samples = 16
+    scene.render.resolution_x = 960
+    scene.render.resolution_y = 640
+    scene.render.image_settings.file_format = 'JPEG'
+    scene.render.filepath = os.path.join(dump_dir, 'blender53_closeup.jpg')
+    bpy.ops.render.render(write_still=True)
+print('BLENDER_AUDIT_OK')
+"#;
+        let audit_script = out_dir.join("audit_blend.py");
+        fs::write(&audit_script, audit_py).unwrap();
+        let output = hidden_cmd(&_blender)
+            .arg("--background")
+            .arg(&dest)
+            .arg("--python-exit-code")
+            .arg("1")
+            .arg("--python")
+            .arg(&audit_script)
+            .arg("--")
+            .arg(&dump_dir)
+            .output()
+            .expect("run blender audit");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = fs::remove_dir_all(&out_dir);
+        assert!(
+            output.status.success() && stdout.contains("BLENDER_AUDIT_OK"),
+            "Blender 5.3 audit failed!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
     }
 }
