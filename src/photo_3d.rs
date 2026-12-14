@@ -76,6 +76,10 @@ pub struct PhotoRenderParams<'a> {
     pub hovered_face_id: Option<usize>,
     pub active_face_id: Option<usize>,
     pub is_export: bool,
+    /// Optional normalized sub-region crop `[u0, v0, u1, v1]` in `[0..1]` (top-left origin)
+    /// relative to `crop_viewport_size` `[vp_w, vp_h]` for exact screen-snip high-res JPG renders.
+    pub crop_uv: Option<[f32; 4]>,
+    pub crop_viewport_size: Option<[f32; 2]>,
 }
 
 struct RenderTargetPair {
@@ -774,9 +778,11 @@ impl PhotoRenderer3D {
     }
 
     fn write_scene_state(&self, params: &PhotoRenderParams<'_>, width: u32, height: u32) {
-        let w = width.max(1) as f64;
-        let h = height.max(1) as f64;
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
+        let (vp_w, vp_h) = match (params.crop_uv, params.crop_viewport_size) {
+            (Some(_), Some([vw, vh])) if vw > 1.0 && vh > 1.0 => (vw as f64, vh as f64),
+            _ => (width.max(1) as f64, height.max(1) as f64),
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vp_w as f32, vp_h as f32));
         let (eye, right, up, forward) = params.cam.basis();
         let focal = Camera3D::focal_px(rect);
 
@@ -795,9 +801,10 @@ impl PhotoRenderer3D {
             up,
             forward,
             focal,
-            w,
-            h,
+            vp_w,
+            vp_h,
             radius,
+            params.crop_uv,
         );
 
         // 3-point commercial studio lighting rig (Z-up) angled off-camera for rich 3-plane sculptural contrast
@@ -1056,6 +1063,8 @@ impl PhotoRenderer3D {
             hovered_face_id: None,
             active_face_id: None,
             is_export: true,
+            crop_uv: params.crop_uv,
+            crop_viewport_size: params.crop_viewport_size,
         };
 
         let target = RenderTargetPair::new(&self.device, w, h, true);
@@ -1526,7 +1535,9 @@ fn hash_live_state(params: &PhotoRenderParams<'_>, w: u32, h: u32) -> u64 {
     hasher.finish()
 }
 
-/// Builds a column-major 4x4 View-Projection matrix matching `Camera3D::project` to the sub-pixel!
+/// Builds a column-major 4x4 View-Projection matrix matching `Camera3D::project` to the sub-pixel,
+/// optionally remapped via off-axis sub-frustum crop `[u0, v0, u1, v1]` in `[0..1]`.
+#[allow(clippy::too_many_arguments)]
 fn build_camera_view_proj(
     cam: &Camera3D,
     eye: Vec3,
@@ -1537,12 +1548,9 @@ fn build_camera_view_proj(
     width: f64,
     height: f64,
     model_radius: f64,
+    crop_uv: Option<[f32; 4]>,
 ) -> [[f32; 4]; 4] {
     // View matrix maps world P -> camera space (x=right, y=up, z=forward)
-    // M_view = [ right.x   right.y   right.z   -dot(right, eye)   ]
-    //          [ up.x      up.y      up.z      -dot(up, eye)      ]
-    //          [ fwd.x     fwd.y     fwd.z     -dot(fwd, eye)     ]
-    //          [ 0         0         0          1                 ]
     let tx = -right.dot(eye);
     let ty = -up.dot(eye);
     let tz = -forward.dot(eye);
@@ -1555,7 +1563,7 @@ fn build_camera_view_proj(
     ];
 
     let far = (cam.distance + model_radius * 10.0).max(16000.0);
-    let proj = if cam.orthographic {
+    let mut proj = if cam.orthographic {
         let scale = focal / cam.distance.max(20.0);
         let sx = 2.0 * scale / width.max(1.0);
         let sy = 2.0 * scale / height.max(1.0);
@@ -1582,7 +1590,44 @@ fn build_camera_view_proj(
         ]
     };
 
+    if let Some([u0, v0, u1, v1]) = crop_uv {
+        let u_min = (u0.min(u1) as f64).clamp(0.0, 0.999);
+        let u_max = (u0.max(u1) as f64).clamp(u_min + 0.001, 1.0);
+        let v_min = (v0.min(v1) as f64).clamp(0.0, 0.999);
+        let v_max = (v0.max(v1) as f64).clamp(v_min + 0.001, 1.0);
+        // NDC: x in [-1, 1] left->right, y in [-1, 1] bottom->top (v=0 is top -> y=+1)
+        let x0 = 2.0 * u_min - 1.0;
+        let x1 = 2.0 * u_max - 1.0;
+        let y1 = 1.0 - 2.0 * v_min;
+        let y0 = 1.0 - 2.0 * v_max;
+        let csx = 2.0 / (x1 - x0);
+        let ctx = -(x0 + x1) / (x1 - x0);
+        let csy = 2.0 / (y1 - y0);
+        let cty = -(y0 + y1) / (y1 - y0);
+        let crop_m = [
+            [csx, 0.0, 0.0, 0.0],
+            [0.0, csy, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [ctx, cty, 0.0, 1.0],
+        ];
+        proj = mat4_mul_f64(crop_m, proj);
+    }
+
     mat4_mul_f32(proj, view)
+}
+
+fn mat4_mul_f64(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0_f64; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += a[k][row] * b[col][k];
+            }
+            out[col][row] = sum;
+        }
+    }
+    out
 }
 
 /// Orthographic light-space View-Projection matrix for 2048x2048 shadow mapping.
@@ -2215,6 +2260,8 @@ mod tests {
                 hovered_face_id: None,
                 active_face_id: None,
                 is_export: true,
+                crop_uv: None,
+                crop_viewport_size: None,
             };
             let (jpg, w, h) = renderer
                 .render_jpeg_bytes(&params, 1600, 1000, 95)

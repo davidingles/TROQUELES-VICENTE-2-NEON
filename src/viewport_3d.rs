@@ -12,6 +12,7 @@ pub struct StudioControls3D {
     pub light_sharpness: f32,
     pub shadow_softness: f32,
     pub panel_open: bool,
+    pub jpg_crop_active: bool,
 }
 
 impl Default for StudioControls3D {
@@ -23,6 +24,7 @@ impl Default for StudioControls3D {
             light_sharpness: 0.50,
             shadow_softness: 0.45,
             panel_open: false,
+            jpg_crop_active: false,
         }
     }
 }
@@ -69,6 +71,8 @@ pub struct Viewport3DResult {
     pub master_timeline_interacted: bool,
     pub photorealistic_toggled: bool,
     pub crease_changed: bool,
+    pub jpg_crop_finished: Option<([f32; 4], [f32; 2])>,
+    pub jpg_crop_cancelled: bool,
 }
 
 /// Active interactive drag state for the Blender-style 3D Hinge-Axis Rotation Gizmo.
@@ -184,6 +188,7 @@ pub struct Camera3D {
     pub last_viewport_rect: Option<Rect>,
     pub gizmo_drag: Option<HingeGizmoDrag>,
     pub timeline_drag: Option<TimelineDrag>,
+    pub jpg_crop_start: Option<Pos2>,
 }
 
 impl Default for Camera3D {
@@ -198,6 +203,7 @@ impl Default for Camera3D {
             last_viewport_rect: None,
             gizmo_drag: None,
             timeline_drag: None,
+            jpg_crop_start: None,
         }
     }
 }
@@ -1363,7 +1369,7 @@ pub fn show_3d_viewport(
     let gizmo_geom_pre = active_hinge.and_then(|h| {
         build_hinge_gizmo_geom(h, cam, rect, eye_pre, right_pre, up_pre, forward_pre)
     });
-    let (over_fold_gizmo, dragging_fold_gizmo) = if !over_corner_gizmo || cam.gizmo_drag.is_some() {
+    let (over_fold_gizmo, dragging_fold_gizmo) = if !studio.jpg_crop_active && (!over_corner_gizmo || cam.gizmo_drag.is_some()) {
         interact_hinge_rotation_gizmo(
             ui,
             rect,
@@ -1379,7 +1385,7 @@ pub fn show_3d_viewport(
     } else {
         (false, false)
     };
-    let block_canvas_nav = over_corner_gizmo || over_fold_gizmo || dragging_fold_gizmo;
+    let block_canvas_nav = studio.jpg_crop_active || over_corner_gizmo || over_fold_gizmo || dragging_fold_gizmo;
 
     // Orbit (Left Drag — blocked when grabbing the 3D Hinge Rotation Gizmo or corner XYZ gizmo)
     if !block_canvas_nav && response.dragged_by(egui::PointerButton::Primary) {
@@ -1395,9 +1401,10 @@ pub fn show_3d_viewport(
         });
     }
 
-    // Pan (Right or Middle Drag)
-    if response.dragged_by(egui::PointerButton::Secondary)
-        || response.dragged_by(egui::PointerButton::Middle)
+    // Pan (Right or Middle Drag — disabled during JPG crop framing)
+    if !studio.jpg_crop_active
+        && (response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle))
     {
         let d = response.drag_delta();
         let (_, right, up, _) = cam.basis();
@@ -1490,6 +1497,8 @@ pub fn show_3d_viewport(
                 hovered_face_id: None,
                 active_face_id: None,
                 is_export: false,
+                crop_uv: None,
+                crop_viewport_size: None,
             };
             if let Some(tex_id) = pctx.renderer.render_live(&params, w_px, h_px) {
                 painter.image(
@@ -1667,6 +1676,8 @@ pub fn show_3d_viewport(
                 hovered_face_id,
                 active_face_id: active_child_fid,
                 is_export: false,
+                crop_uv: None,
+                crop_viewport_size: None,
             };
             if let Some(tex_id) = pctx.renderer.render_live(&params, w_px, h_px) {
                 painter.image(
@@ -2235,6 +2246,181 @@ pub fn show_3d_viewport(
                 );
             });
         }
+    }
+
+    // 4c. Interactive Screen-Snip Crop Overlay for "Guardar 3D (.jpg)"
+    if studio.jpg_crop_active {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        let (esc_pressed, primary_pressed, primary_down, primary_released, secondary_clicked, ptr_pos) =
+            ui.ctx().input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.primary_released(),
+                    i.pointer.secondary_clicked(),
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                )
+            });
+
+        if esc_pressed || secondary_clicked {
+            studio.jpg_crop_active = false;
+            cam.jpg_crop_start = None;
+            result.jpg_crop_cancelled = true;
+            ui.ctx().request_repaint();
+        } else {
+            let clamp_in_rect = |p: Pos2| -> Pos2 {
+                Pos2::new(p.x.clamp(rect.min.x, rect.max.x), p.y.clamp(rect.min.y, rect.max.y))
+            };
+            if primary_pressed && cam.jpg_crop_start.is_none() {
+                if let Some(mp) = ptr_pos.filter(|p| rect.contains(*p)) {
+                    cam.jpg_crop_start = Some(mp);
+                }
+            }
+
+            if let Some(p0) = cam.jpg_crop_start {
+                let p1 = ptr_pos.map(clamp_in_rect).unwrap_or(p0);
+                let crop_rect = Rect::from_two_pos(p0, p1);
+                let mask_col = Color32::from_rgba_unmultiplied(4, 8, 16, 148);
+                // 4 darkened outer bands leaving the framed JPG region 100% clear
+                painter.rect_filled(
+                    Rect::from_min_max(rect.min, Pos2::new(rect.max.x, crop_rect.min.y)),
+                    0.0,
+                    mask_col,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(rect.min.x, crop_rect.max.y), rect.max),
+                    0.0,
+                    mask_col,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.min.x, crop_rect.min.y),
+                        Pos2::new(crop_rect.min.x, crop_rect.max.y),
+                    ),
+                    0.0,
+                    mask_col,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(crop_rect.max.x, crop_rect.min.y),
+                        Pos2::new(rect.max.x, crop_rect.max.y),
+                    ),
+                    0.0,
+                    mask_col,
+                );
+
+                // Subtle rule-of-thirds composition lines inside the crop frame
+                if crop_rect.width() > 36.0 && crop_rect.height() > 36.0 {
+                    let third_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55));
+                    for k in [1.0_f32 / 3.0, 2.0_f32 / 3.0] {
+                        let gx = crop_rect.min.x + crop_rect.width() * k;
+                        let gy = crop_rect.min.y + crop_rect.height() * k;
+                        painter.line_segment(
+                            [Pos2::new(gx, crop_rect.min.y), Pos2::new(gx, crop_rect.max.y)],
+                            third_stroke,
+                        );
+                        painter.line_segment(
+                            [Pos2::new(crop_rect.min.x, gy), Pos2::new(crop_rect.max.x, gy)],
+                            third_stroke,
+                        );
+                    }
+                }
+
+                // Crisp amber-gold outer frame + white inner hairline + corner brackets
+                let gold = Color32::from_rgb(0xfb, 0xbf, 0x24);
+                painter.rect_stroke(crop_rect, 0.0, Stroke::new(2.0_f32, gold), egui::StrokeKind::Outside);
+                painter.rect_stroke(
+                    crop_rect,
+                    0.0,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 195)),
+                    egui::StrokeKind::Inside,
+                );
+                let clen = 12.0_f32.min(crop_rect.width() * 0.3).min(crop_rect.height() * 0.3);
+                if clen >= 4.0 {
+                    let cs = Stroke::new(3.0_f32, Color32::WHITE);
+                    let corners = [
+                        (crop_rect.left_top(), 1.0_f32, 1.0_f32),
+                        (crop_rect.right_top(), -1.0_f32, 1.0_f32),
+                        (crop_rect.left_bottom(), 1.0_f32, -1.0_f32),
+                        (crop_rect.right_bottom(), -1.0_f32, -1.0_f32),
+                    ];
+                    for (c, sx, sy) in corners {
+                        painter.line_segment([c, Pos2::new(c.x + sx * clen, c.y)], cs);
+                        painter.line_segment([c, Pos2::new(c.x, c.y + sy * clen)], cs);
+                    }
+                }
+
+                // Live output resolution pill
+                if crop_rect.width() >= 12.0 && crop_rect.height() >= 12.0 {
+                    let aspect = (crop_rect.width() / crop_rect.height().max(1.0)) as f64;
+                    let (ew, eh) = if aspect >= 1.0 {
+                        (2400u32, ((2400.0 / aspect).round() as u32).clamp(256, 2400))
+                    } else {
+                        (((2400.0 * aspect).round() as u32).clamp(256, 2400), 2400u32)
+                    };
+                    let dim_txt = format!("JPG: {} × {} px", (ew / 2) * 2, (eh / 2) * 2);
+                    let g = painter.layout_no_wrap(dim_txt, FontId::proportional(13.0), Color32::WHITE);
+                    let pill_y = if crop_rect.min.y > rect.min.y + 34.0 {
+                        crop_rect.min.y - 16.0
+                    } else {
+                        (crop_rect.max.y + 16.0).min(rect.max.y - 16.0)
+                    };
+                    let pill_c = Pos2::new(
+                        crop_rect.center().x.clamp(rect.min.x + g.size().x * 0.6 + 10.0, rect.max.x - g.size().x * 0.6 - 10.0),
+                        pill_y,
+                    );
+                    let pr = Rect::from_center_size(pill_c, g.size() + egui::vec2(16.0, 8.0));
+                    painter.rect_filled(pr, 5.0, Color32::from_rgba_unmultiplied(15, 23, 42, 235));
+                    painter.rect_stroke(pr, 5.0, Stroke::new(1.2_f32, gold), egui::StrokeKind::Inside);
+                    painter.galley(
+                        Pos2::new(pr.center().x - g.size().x * 0.5, pr.center().y - g.size().y * 0.5),
+                        g,
+                        Color32::WHITE,
+                    );
+                }
+
+                if primary_released || !primary_down {
+                    cam.jpg_crop_start = None;
+                    if crop_rect.width() >= 12.0 && crop_rect.height() >= 12.0 {
+                        let rw = rect.width().max(1.0);
+                        let rh = rect.height().max(1.0);
+                        let u0 = ((crop_rect.min.x - rect.min.x) / rw).clamp(0.0, 1.0);
+                        let v0 = ((crop_rect.min.y - rect.min.y) / rh).clamp(0.0, 1.0);
+                        let u1 = ((crop_rect.max.x - rect.min.x) / rw).clamp(0.0, 1.0);
+                        let v1 = ((crop_rect.max.y - rect.min.y) / rh).clamp(0.0, 1.0);
+                        studio.jpg_crop_active = false;
+                        result.jpg_crop_finished = Some(([u0, v0, u1, v1], [rw, rh]));
+                    }
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                // Waiting for user to start dragging the crop rectangle
+                painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(4, 8, 16, 72));
+                let msg = "RECORTE RENDER 3D (.jpg) — Haz clic y arrastra para marcar el encuadre · Esc o clic derecho: cancelar";
+                let g = painter.layout_no_wrap(msg.to_string(), FontId::proportional(13.5), Color32::WHITE);
+                let pr = Rect::from_center_size(
+                    Pos2::new(rect.center().x, rect.min.y + 30.0),
+                    g.size() + egui::vec2(22.0, 12.0),
+                );
+                painter.rect_filled(pr, 7.0, Color32::from_rgba_unmultiplied(15, 23, 42, 238));
+                painter.rect_stroke(
+                    pr,
+                    7.0,
+                    Stroke::new(1.5_f32, Color32::from_rgb(0xfb, 0xbf, 0x24)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    Pos2::new(pr.center().x - g.size().x * 0.5, pr.center().y - g.size().y * 0.5),
+                    g,
+                    Color32::WHITE,
+                );
+            }
+        }
+    } else {
+        cam.jpg_crop_start = None;
     }
 
     let hud_clip = Rect::from_min_max(rect.min, Pos2::new((rect.max.x - 130.0).max(rect.min.x + 80.0), rect.max.y));

@@ -10656,7 +10656,28 @@ public class MapiHelper {{\n\
         })
     }
 
-    fn action_export_jpg_3d(&mut self) {
+    fn start_jpg_crop_3d(&mut self) {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
+        self.ensure_mesh_3d();
+        if self.cached_mesh_3d.tris.is_empty() {
+            self.status = "No hay caras cerradas para renderizar el 3D en JPG.".into();
+            return;
+        }
+        if self.view_mode == ViewMode::Mode2D {
+            self.view_mode = ViewMode::Mode3D;
+        }
+        if !self.cam_3d.auto_fitted {
+            self.cam_3d.fit(&self.cached_mesh_3d);
+        }
+        self.studio_3d.jpg_crop_active = true;
+        self.cam_3d.jpg_crop_start = None;
+        self.status =
+            "Recorte Render 3D (.jpg): haz clic y arrastra en el lienzo 3D para marcar el encuadre (Esc o clic derecho para cancelar)."
+                .into();
+    }
+
+    fn action_export_jpg_3d(&mut self, crop: Option<([f32; 4], [f32; 2])>) {
         self.planar
             .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
         self.ensure_mesh_3d();
@@ -10683,16 +10704,21 @@ public class MapiHelper {{\n\
             return;
         };
 
-        // Match the exact aspect ratio of the current 3D viewport at crisp high resolution (up to 2400px)
-        let aspect = self
-            .cam_3d
-            .last_viewport_rect
-            .map(|r| (r.width() / r.height().max(1.0)).clamp(0.45, 2.5))
-            .unwrap_or(16.0 / 10.0) as f64;
-        let (export_w, export_h) = if aspect >= 1.0 {
-            (2400u32, ((2400.0 / aspect).round() as u32).clamp(960, 2400))
+        // Match the exact aspect ratio of the user's drawn crop rectangle (or full 3D viewport) at up to 2400px
+        let aspect = if let Some(([u0, v0, u1, v1], [vw, vh])) = crop {
+            let cw = ((u1 - u0).abs() * vw).max(1.0);
+            let ch = ((v1 - v0).abs() * vh).max(1.0);
+            (cw / ch).clamp(0.2, 5.0) as f64
         } else {
-            (((2400.0 * aspect).round() as u32).clamp(960, 2400), 2400u32)
+            self.cam_3d
+                .last_viewport_rect
+                .map(|r| (r.width() / r.height().max(1.0)).clamp(0.45, 2.5))
+                .unwrap_or(16.0 / 10.0) as f64
+        };
+        let (export_w, export_h) = if aspect >= 1.0 {
+            (2400u32, ((2400.0 / aspect).round() as u32).clamp(256, 2400))
+        } else {
+            (((2400.0 * aspect).round() as u32).clamp(256, 2400), 2400u32)
         };
 
         let Some(renderer) = self.photo_renderer_3d.as_mut() else {
@@ -10714,6 +10740,8 @@ public class MapiHelper {{\n\
             hovered_face_id: None,
             active_face_id: None,
             is_export: true,
+            crop_uv: crop.map(|(uv, _)| uv),
+            crop_viewport_size: crop.map(|(_, sz)| sz),
         };
         match renderer.render_jpeg_bytes(&params, export_w, export_h, 95) {
             Ok((bytes, w, h)) => match std::fs::write(&path, &bytes) {
@@ -13382,7 +13410,7 @@ impl eframe::App for CadApp {
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                let save_items: [(&str, &str, &str, Color32); 9] = [
+                                let save_items: [(&str, &str, &str, Color32); 8] = [
                                     (
                                         "TV2",
                                         "Guardar proyecto…  Ctrl+S",
@@ -13422,7 +13450,7 @@ impl eframe::App for CadApp {
                                     (
                                         "JPG",
                                         "Guardar 3D (.jpg)",
-                                        "Render fotorrealista de la vista y fotograma actual",
+                                        "Encuadra un recorte en el 3D y guarda el render",
                                         Color32::from_rgb(0xea, 0xb3, 0x08),
                                     ),
                                     (
@@ -13430,12 +13458,6 @@ impl eframe::App for CadApp {
                                         "Subir a Visor Web (GitHub)...",
                                         "Publicar .glb en cajas_threejs-01 con clave",
                                         Color32::from_rgb(0x16, 0xa3, 0x4a),
-                                    ),
-                                    (
-                                        "IMG",
-                                        "Colocar imagen (PNG/JPG)",
-                                        "Superponer gráfica o referencia en el lienzo",
-                                        Color32::from_rgb(0x93, 0x33, 0xea),
                                     ),
                                 ];
                                 let count = save_items.len();
@@ -13506,7 +13528,7 @@ impl eframe::App for CadApp {
                                         };
 
                                         for (idx, (badge, title, subtitle, accent)) in save_items.iter().enumerate() {
-                                            if idx == 1 || idx == 4 || idx == 8 {
+                                            if idx == 1 || idx == 4 {
                                                 ui.separator();
                                             }
                                             let is_sel = idx == sel_idx;
@@ -13600,9 +13622,8 @@ impl eframe::App for CadApp {
                             Some(3) => self.show_pdf_modal = true,
                             Some(4) => self.action_export_glb(),
                             Some(5) => self.action_export_blend(),
-                            Some(6) => self.action_export_jpg_3d(),
+                            Some(6) => self.start_jpg_crop_3d(),
                             Some(7) => self.open_publish_modal(),
-                            Some(8) => self.action_load_artwork(ctx),
                             _ => {}
                         }
                     }
@@ -17074,6 +17095,11 @@ impl eframe::App for CadApp {
                 "Foto-realismo 3D desactivado (vista CAD estándar).".into()
             };
         }
+        if let Some(crop) = vp3d_res_split.jpg_crop_finished {
+            self.action_export_jpg_3d(Some(crop));
+        } else if vp3d_res_split.jpg_crop_cancelled {
+            self.status = "Recorte Render 3D (.jpg) cancelado.".into();
+        }
         let split_changed = self.apply_viewport_3d_result(vp3d_res_split) || vp3d_res_split.crease_changed;
         if split_changed
             || (self.fold_progress - prev_fold_progress).abs() > 1e-9
@@ -17136,6 +17162,11 @@ impl eframe::App for CadApp {
                         } else {
                             "Foto-realismo 3D desactivado (vista CAD estándar).".into()
                         };
+                    }
+                    if let Some(crop) = res.jpg_crop_finished {
+                        self.action_export_jpg_3d(Some(crop));
+                    } else if res.jpg_crop_cancelled {
+                        self.status = "Recorte Render 3D (.jpg) cancelado.".into();
                     }
                     let full_changed = self.apply_viewport_3d_result(res) || res.crease_changed;
                     if full_changed
