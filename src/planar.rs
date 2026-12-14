@@ -781,24 +781,43 @@ pub fn build_planar_graph_with_options(
             }
         }
 
-        // Rule H2: Boundary-touching / crease-straddling cut-only holes ("hembras / ojos / ranuras",
-        // e.g. locking slots on the crease between BASE and side walls in #150010).
-        // They have 0 fold hinges, share Cut edges with hinged cardboard panels, and have little/no free exterior.
+        // Rule H2 & H3: Boundary-touching / crease-straddling / crease-tangent holes ("hembras / ojos / ranuras",
+        // e.g. locking slots A4, A5, A7, A8 in #150010, even when one straight side overlaps a red Fold crease!).
         if any_hinged {
             loop {
                 let mut changed = false;
+
+                // Build current solid-face adjacency (sharing any edge) for non-articulation / pair-adjacency checks
+                let mut solid_adj: Vec<HashSet<usize>> = vec![HashSet::new(); nf];
+                for ei in 0..edges.len() {
+                    if let (Some(a), Some(b)) = (he_face[ei * 2], he_face[ei * 2 + 1]) {
+                        if a != b && !faces[a].is_hole && !faces[b].is_hole {
+                            solid_adj[a].insert(b);
+                            solid_adj[b].insert(a);
+                        }
+                    }
+                }
+
                 for i in 0..nf {
-                    if has_hinge[i] || faces[i].is_hole {
+                    if faces[i].is_hole {
                         continue;
                     }
                     let mut total_perim = 0.0_f64;
                     let mut ext_len = 0.0_f64;
+                    let mut cut_len = 0.0_f64;
                     let mut shared_with_solid_or_hole = 0.0_f64;
                     let mut touches_hinged_or_hole = false;
                     let mut max_neighbor_area = 0.0_f64;
+                    let mut max_neighbor_min_dim = 0.0_f64;
+                    let mut solid_nbrs: Vec<usize> = Vec::new();
+
                     for &he in &face_cycle_hes[i] {
+                        let ei = he / 2;
                         let len = verts[he_from[he]].dist(verts[he_to[he]]);
                         total_perim += len;
+                        if edges[ei].2 == StrokeKind::Cut {
+                            cut_len += len;
+                        }
                         match he_face[he ^ 1] {
                             None => ext_len += len,
                             Some(other) if other != i => {
@@ -807,16 +826,58 @@ pub fn build_planar_graph_with_options(
                                     shared_with_solid_or_hole += len;
                                     max_neighbor_area = max_neighbor_area.max(faces[other].area_mm2);
                                 }
+                                if !faces[other].is_hole {
+                                    if !solid_nbrs.contains(&other) {
+                                        solid_nbrs.push(other);
+                                    }
+                                    let fb = &faces[other];
+                                    let nb_min_dim =
+                                        (fb.bbox_max.x - fb.bbox_min.x).min(fb.bbox_max.y - fb.bbox_min.y);
+                                    max_neighbor_min_dim = max_neighbor_min_dim.max(nb_min_dim);
+                                }
                             }
                             _ => {}
                         }
                     }
-                    if total_perim > 1e-6
+
+                    if total_perim <= 1e-6 {
+                        continue;
+                    }
+
+                    // H2: Purely Cut-bounded face (0 fold hinges) embedded between hinged panels
+                    let mark_h2 = !has_hinge[i]
                         && touches_hinged_or_hole
                         && (ext_len / total_perim <= 0.45
                             || shared_with_solid_or_hole / total_perim >= 0.55)
-                        && faces[i].area_mm2 < max_neighbor_area * 0.85
-                    {
+                        && faces[i].area_mm2 < max_neighbor_area * 0.85;
+
+                    // H3: Crease-tangent locking slot ("hembra" like A4/A5/A7/A8 where one straight edge
+                    // overlaps the continuous red Fold crease line, while its U-shaped pocket is blue Cut):
+                    // Must have ZERO free exterior boundary (ext_len < 0.5 mm — so narrow double-wall bridge
+                    // strips like A2/A10 touching the exterior are NEVER marked!), mostly Cut perimeter (>= 35%),
+                    // tiny area/width relative to neighbors, and all solid neighbors already directly adjacent!
+                    let f_min_dim = (faces[i].bbox_max.x - faces[i].bbox_min.x)
+                        .min(faces[i].bbox_max.y - faces[i].bbox_min.y);
+                    let mark_h3 = !mark_h2
+                        && ext_len < 0.5
+                        && cut_len / total_perim >= 0.35
+                        && !solid_nbrs.is_empty()
+                        && faces[i].area_mm2 < max_neighbor_area * 0.12
+                        && f_min_dim < max_neighbor_min_dim * 0.30
+                        && {
+                            let mut all_pairs_adj = true;
+                            for a_i in 0..solid_nbrs.len() {
+                                for b_i in (a_i + 1)..solid_nbrs.len() {
+                                    if !solid_adj[solid_nbrs[a_i]].contains(&solid_nbrs[b_i]) {
+                                        all_pairs_adj = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            all_pairs_adj
+                        };
+
+                    if mark_h2 || mark_h3 {
                         faces[i].is_hole = true;
                         changed = true;
                     }
@@ -825,6 +886,13 @@ pub fn build_planar_graph_with_options(
                     break;
                 }
             }
+        }
+
+        // Strip any spurious FoldHinge touching a detected hole so holes NEVER get crease knuckles
+        // and neighboring panels emit clean corrugated cut walls around every side of the hole!
+        hinges.retain(|h| !faces[h.face_a].is_hole && !faces[h.face_b].is_hole);
+        for (idx, h) in hinges.iter_mut().enumerate() {
+            h.id = idx;
         }
     }
 

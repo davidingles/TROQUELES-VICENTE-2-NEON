@@ -9690,6 +9690,10 @@ public class MapiHelper {{\n\
     }
 
     fn current_fold_angles_vec(&self) -> Vec<(usize, f64)> {
+        self.current_fold_angles_vec_at(self.fold_progress)
+    }
+
+    fn current_fold_angles_vec_at(&self, progress: f64) -> Vec<(usize, f64)> {
         let support_root = self.effective_support_face_id();
         let ord_ids = self.resolve_face_pts(&self.fold_order_pts);
         let neg_ids = self.resolve_face_pts(&self.negative_fold_pts);
@@ -9726,7 +9730,7 @@ public class MapiHelper {{\n\
         let numbered_steps = self.effective_numbered_steps(support_root);
         fold_3d::compute_current_face_angles(
             &self.planar,
-            self.fold_progress,
+            progress,
             fold_3d::FoldOptions {
                 root_face_id: support_root,
                 fold_order: &ord_ids,
@@ -10344,6 +10348,258 @@ public class MapiHelper {{\n\
         self.status = format!(
             "Animación automática coherente ({stage_count} fase(s) sin colisiones): montando el troquel hasta 90°..."
         );
+    }
+
+    /// Locks the current 3D pose as the FINAL keyframe (`t = 1.0`, last frame of `fold_total_frames`)
+    /// for every animated area, stretching the entire timeline `0..cur` across the full default
+    /// duration without shortening `fold_total_frames`, so NO rotation happens past this pose!
+    fn action_set_final_keyframe_3d(&mut self) -> bool {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
+        let cur_p = self.fold_progress.clamp(0.0, 2.0);
+        if cur_p <= 1e-4 {
+            self.status = "Avanza primero la barra de Montaje hasta la posición final deseada antes de pulsar «Fijar fotograma final».".into();
+            return false;
+        }
+        let total_f = self.fold_total_frames.clamp(20, 600);
+
+        // Case 1: Already driven by explicit keyframe tracks (`fold_tracks`)
+        if !self.fold_tracks.is_empty() {
+            let cur_t = (cur_p * 0.5).clamp(0.0, 1.0);
+            if cur_t <= 1e-4 {
+                self.status = "Avanza al menos un fotograma antes de fijar el fotograma final.".into();
+                return false;
+            }
+            self.push_fold_undo();
+            for tr in &mut self.fold_tracks {
+                let end_deg = tr.eval_deg(cur_t);
+                let mut kfs: Vec<fold_3d::FoldKeyframe> = tr
+                    .keyframes
+                    .iter()
+                    .copied()
+                    .filter(|k| k.t < cur_t - 1e-6)
+                    .collect();
+                kfs.push(fold_3d::FoldKeyframe {
+                    t: cur_t,
+                    angle_deg: end_deg,
+                });
+                for kf in &mut kfs {
+                    kf.t = (kf.t / cur_t).clamp(0.0, 1.0);
+                }
+                if let Some(last) = kfs.last_mut() {
+                    last.t = 1.0;
+                }
+                // Deduplicate identical times (keeping the latest angle)
+                let mut deduped: Vec<fold_3d::FoldKeyframe> = Vec::with_capacity(kfs.len());
+                for kf in kfs {
+                    if let Some(prev) = deduped.last_mut() {
+                        if (prev.t - kf.t).abs() < 1e-6 {
+                            *prev = kf;
+                            continue;
+                        }
+                    }
+                    deduped.push(kf);
+                }
+                if let Some(last) = deduped.last_mut() {
+                    last.t = 1.0;
+                    last.angle_deg = end_deg;
+                }
+                tr.keyframes = deduped;
+                tr.awaiting_initial_angle = false;
+            }
+            self.selected_keyframes.clear();
+            self.fold_animating = false;
+            self.fold_auto_finish = false;
+            self.fold_progress = 2.0;
+            if self.view_mode != ViewMode::Mode2D {
+                self.ensure_mesh_3d();
+            }
+            self.status = format!(
+                "Fotograma final fijado en F{total_f} para {} área(s): animación prolongada a los {total_f} fotogramas sin más rotaciones después.",
+                self.fold_tracks.len()
+            );
+            return true;
+        }
+
+        // Case 2: Bake active `Numerar dobleces`, `Animación automática`, `fold_order`, or `manual_fold`
+        // from `0..=cur_p` into full-duration keyframe tracks stretched cleanly across `0.0..=1.0` (`F0..F{total_f}`).
+        let support_root = self.effective_support_face_id();
+        let eff_numbered = self.effective_numbered_steps(support_root);
+        let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
+        let links = fold_3d::compute_hinge_links(&self.planar, support_root);
+        let fold_root = self.planar.base_face_id.unwrap_or(0);
+        let n_faces = self.planar.faces.len();
+
+        let mut unique_steps: Vec<usize> = eff_numbered
+            .iter()
+            .filter_map(|&(fid, st)| {
+                if fid < n_faces && fid != fold_root && !self.planar.faces[fid].is_hole && st > 0 {
+                    Some(st)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        unique_steps.sort_unstable();
+        unique_steps.dedup();
+
+        // Collect all unique progress breakpoints needed across all faces so each breakpoint is evaluated once
+        let mut all_ps: Vec<f64> = vec![0.0, cur_p];
+        if !unique_steps.is_empty() {
+            let m = unique_steps.len() as f64;
+            for s in 0..=unique_steps.len() {
+                let p1 = s as f64 / m;
+                if p1 < cur_p {
+                    all_ps.push(p1);
+                }
+                let p2 = 1.0 + s as f64 / m;
+                if p2 < cur_p {
+                    all_ps.push(p2);
+                }
+            }
+        } else if !fold_order_ids.is_empty() {
+            let ord_n = fold_order_ids.len() + 1;
+            let n = ord_n as f64;
+            for s in 0..=ord_n {
+                let p1 = s as f64 / n;
+                if p1 < cur_p {
+                    all_ps.push(p1);
+                }
+            }
+            if 1.0 < cur_p {
+                all_ps.push(1.0);
+            }
+        }
+        all_ps.sort_by(|a, b| a.total_cmp(b));
+        all_ps.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+        let sampled: Vec<(f64, Vec<(usize, f64)>)> = all_ps
+            .iter()
+            .map(|&p| (p, self.current_fold_angles_vec_at(p)))
+            .collect();
+
+        let deg_at = |sample_idx: usize, fid: usize| -> f64 {
+            sampled[sample_idx]
+                .1
+                .iter()
+                .find(|&&(f, _)| f == fid)
+                .map(|&(_, rad)| rad.to_degrees())
+                .unwrap_or(0.0)
+        };
+
+        let mut baked: Vec<(f64, usize, FoldTrack)> = Vec::new();
+        for fid in 0..n_faces {
+            if fid == fold_root || self.planar.faces[fid].is_hole {
+                continue;
+            }
+            // If numbered steps are active, unnumbered faces must stay flat (no track)
+            if !unique_steps.is_empty() && !eff_numbered.iter().any(|&(f, _)| f == fid) {
+                continue;
+            }
+
+            let raw_kfs: Vec<fold_3d::FoldKeyframe> = sampled
+                .iter()
+                .enumerate()
+                .map(|(si, &(p, _))| fold_3d::FoldKeyframe {
+                    t: if si + 1 == sampled.len() {
+                        1.0
+                    } else {
+                        (p / cur_p).clamp(0.0, 1.0)
+                    },
+                    angle_deg: deg_at(si, fid),
+                })
+                .collect();
+
+            let min_d = raw_kfs
+                .iter()
+                .map(|k| k.angle_deg)
+                .fold(f64::INFINITY, f64::min);
+            let max_d = raw_kfs
+                .iter()
+                .map(|k| k.angle_deg)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if max_d.abs().max(min_d.abs()) < 1e-3 {
+                continue;
+            }
+
+            // Simplify strictly collinear interior samples while preserving exact motion start/end + final lock at t=1.0
+            let mut kfs: Vec<fold_3d::FoldKeyframe> = Vec::with_capacity(raw_kfs.len());
+            for (idx, &kf) in raw_kfs.iter().enumerate() {
+                if idx == 0 || idx + 1 == raw_kfs.len() {
+                    kfs.push(kf);
+                    continue;
+                }
+                let prev = *kfs.last().unwrap();
+                let next = raw_kfs[idx + 1];
+                let dt = next.t - prev.t;
+                if dt > 1e-6 {
+                    let interp = prev.angle_deg + (next.angle_deg - prev.angle_deg) * ((kf.t - prev.t) / dt);
+                    if (kf.angle_deg - interp).abs() < 0.05 {
+                        continue;
+                    }
+                }
+                kfs.push(kf);
+            }
+            // Trim redundant leading flat keyframe at t=0.0 if the motion starts cleanly at a later keyframe
+            if kfs.len() >= 3
+                && (kfs[0].t).abs() < 1e-6
+                && (kfs[1].angle_deg - kfs[0].angle_deg).abs() < 1e-3
+            {
+                kfs.remove(0);
+            }
+            if let Some(last) = kfs.last_mut() {
+                last.t = 1.0;
+            }
+
+            let first_motion_t = kfs.first().map(|k| k.t).unwrap_or(0.0);
+            let link_opt = links.iter().find(|l| l.canonical_face_id == fid);
+            let pt = link_opt
+                .and_then(|l| self.planar.faces.get(l.child_face_id))
+                .map(|f| f.centroid)
+                .unwrap_or(self.planar.faces[fid].centroid);
+            let hinge_pt = link_opt.map(|l| l.mid_2d);
+
+            baked.push((
+                first_motion_t,
+                fid,
+                FoldTrack {
+                    pt,
+                    hinge_pt,
+                    keyframes: kfs,
+                    awaiting_initial_angle: false,
+                },
+            ));
+        }
+
+        if baked.is_empty() {
+            self.status = "Ninguna área tiene rotación activa hasta este punto; dobla o numera áreas primero.".into();
+            return false;
+        }
+
+        baked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        self.push_fold_undo();
+        self.fold_tracks = baked.into_iter().map(|(_, _, tr)| tr).collect();
+        self.numbered_fold_pts.clear();
+        self.fold_order_pts.clear();
+        self.manual_fold_enabled = false;
+        self.manual_fold_pts.clear();
+        self.animation_cleared = true;
+        self.fold_pick_mode = FoldPickMode::None;
+        self.cam_3d.dragging_fold_number = None;
+        self.selected_fold_track = None;
+        self.selected_keyframes.clear();
+        self.fold_animating = false;
+        self.fold_auto_finish = false;
+        self.fold_progress = 2.0;
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
+        }
+        self.status = format!(
+            "Fotograma final fijado en F{total_f} para {} área(s): animación prolongada a los {total_f} fotogramas sin más rotaciones después.",
+            self.fold_tracks.len()
+        );
+        true
     }
 
     fn current_3d_pick_banner(&self) -> Option<&'static str> {
@@ -16679,6 +16935,12 @@ impl eframe::App for CadApp {
                                 } else {
                                     self.action_reset_total_3d();
                                 }
+                            }
+
+                            // Fijar fotograma final: establece la postura actual como el último fotograma clave (100%)
+                            // prolongando toda la animación a la duración completa sin más rotaciones después.
+                            if opt_action_btn(ui, "Fijar fotograma final", Color32::from_rgb(0xd9, 0x77, 0x06)) {
+                                self.action_set_final_keyframe_3d();
                             }
 
                             // RESET TOTAL (Foto 6): deja el troquel completamente abierto (0°) y borra TODOS los órdenes, tracks y topes

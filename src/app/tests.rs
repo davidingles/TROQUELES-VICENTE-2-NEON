@@ -396,3 +396,64 @@ fn numbered_folds_assign_overwrite_reject_base_and_remove() {
     assert!(app.clear_all_numbered_folds());
     assert!(app.resolve_numbered_steps().is_empty());
 }
+
+#[test]
+fn set_final_keyframe_stretches_numbered_and_track_animations_to_full_duration() {
+    let mut app = CadApp::default();
+    app.load_template_doc(
+        templates::generate_tray(&templates::TrayParams::default()),
+        "Bandeja",
+    );
+    app.planar
+        .ensure_updated_with_auto_base(&app.doc, app.preferred_base_pt, true);
+    let base_id = app.planar.base_face_id.expect("tray must have base");
+    let flaps: Vec<usize> = (0..app.planar.faces.len())
+        .filter(|&f| f != base_id && !app.planar.faces[f].is_hole)
+        .collect();
+    assert!(flaps.len() >= 3);
+
+    let default_frames = app.fold_total_frames;
+    assert!(app.assign_numbered_fold_face(flaps[0], 1));
+    assert!(app.assign_numbered_fold_face(flaps[1], 2));
+
+    // User scrubs to 90° (fold_progress = 1.0, halfway on the 0..180° bar) and locks it as final keyframe!
+    app.fold_progress = 1.0;
+    assert!(app.action_set_final_keyframe_3d());
+
+    // Duration (total frames) must NOT shrink; playhead jumps to final frame (fold_progress = 2.0 -> 100%)
+    assert_eq!(app.fold_total_frames, default_frames);
+    assert!((app.fold_progress - 2.0).abs() < 1e-6);
+    assert_eq!(app.fold_tracks.len(), 2, "Only the 2 numbered flaps should have tracks");
+
+    let deg_at = |app: &CadApp, prog: f64, fid: usize| -> f64 {
+        app.current_fold_angles_vec_at(prog)
+            .iter()
+            .find(|&&(f, _)| f == fid)
+            .map(|&(_, r)| r.to_degrees())
+            .unwrap_or(0.0)
+    };
+
+    // Stretched across full 0..2.0 (0%..100%):
+    // - At 25% (prog = 0.5): flap 0 is halfway (45°), flap 1 is still 0°
+    assert!((deg_at(&app, 0.5, flaps[0]) - 45.0).abs() < 0.5);
+    assert!(deg_at(&app, 0.5, flaps[1]).abs() < 0.5);
+    // - At 50% (prog = 1.0): flap 0 reached 90°, flap 1 is at 0° (about to start)
+    assert!((deg_at(&app, 1.0, flaps[0]) - 90.0).abs() < 0.5);
+    assert!(deg_at(&app, 1.0, flaps[1]).abs() < 0.5);
+    // - At 75% (prog = 1.5): flap 0 holds 90°, flap 1 is halfway (45°)
+    assert!((deg_at(&app, 1.5, flaps[0]) - 90.0).abs() < 0.5);
+    assert!((deg_at(&app, 1.5, flaps[1]) - 45.0).abs() < 0.5);
+    // - At 100% (prog = 2.0, final frame): BOTH locked at 90° (NO rotation past 90°!), unnumbered flap 2 stays 0°!
+    assert!((deg_at(&app, 2.0, flaps[0]) - 90.0).abs() < 0.5);
+    assert!((deg_at(&app, 2.0, flaps[1]) - 90.0).abs() < 0.5);
+    assert!(deg_at(&app, 2.0, flaps[2]).abs() < 0.5);
+
+    // Calling 'Fijar fotograma final' again on existing fold_tracks at 50% (prog = 1.0)
+    // stretches 0..50% onto 0..100%, locking flap 0 at 90° and flap 1 at 0° at the final frame!
+    app.fold_progress = 1.0;
+    assert!(app.action_set_final_keyframe_3d());
+    assert_eq!(app.fold_total_frames, default_frames);
+    assert!((deg_at(&app, 1.0, flaps[0]) - 45.0).abs() < 0.5);
+    assert!((deg_at(&app, 2.0, flaps[0]) - 90.0).abs() < 0.5);
+    assert!(deg_at(&app, 2.0, flaps[1]).abs() < 0.5);
+}

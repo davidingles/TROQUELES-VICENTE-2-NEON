@@ -5095,6 +5095,56 @@ mod tests {
             !hits_slot,
             "3D mesh must NOT render cardboard inside a crease-straddling locking slot!"
         );
+
+        // 3. Crease-TANGENT locking slots (exact #150010 A4/A5 geometry from Photos 1 & 2!):
+        //    A single continuous RED Fold line runs along x=100 from y=0..200,
+        //    and two BLUE Cut slots (x=100..106, y=30..70 and y=130..170) sit tangent ON x=100!
+        let mut tang_doc = crate::model::Document::new();
+        tang_doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(300.0, 0.0), crate::model::StrokeKind::Cut, None, None);
+        tang_doc.add_segment(Vec2::new(300.0, 0.0), Vec2::new(300.0, 200.0), crate::model::StrokeKind::Cut, None, None);
+        tang_doc.add_segment(Vec2::new(300.0, 200.0), Vec2::new(0.0, 200.0), crate::model::StrokeKind::Cut, None, None);
+        tang_doc.add_segment(Vec2::new(0.0, 200.0), Vec2::new(0.0, 0.0), crate::model::StrokeKind::Cut, None, None);
+        // Continuous RED fold line right along x=100 (overlapping the left edge of both slots!)
+        tang_doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 200.0), crate::model::StrokeKind::Fold, None, None);
+        for (sy0, sy1) in [(30.0, 70.0), (130.0, 170.0)] {
+            tang_doc.add_segment(Vec2::new(100.0, sy0), Vec2::new(106.0, sy0), crate::model::StrokeKind::Cut, None, None);
+            tang_doc.add_segment(Vec2::new(106.0, sy0), Vec2::new(106.0, sy1), crate::model::StrokeKind::Cut, None, None);
+            tang_doc.add_segment(Vec2::new(106.0, sy1), Vec2::new(100.0, sy1), crate::model::StrokeKind::Cut, None, None);
+            tang_doc.add_segment(Vec2::new(100.0, sy1), Vec2::new(100.0, sy0), crate::model::StrokeKind::Cut, None, None);
+        }
+        let gt = crate::planar::build_planar_graph(&tang_doc, None);
+        assert_eq!(
+            gt.solid_face_count(),
+            2,
+            "Crease-tangent slots A4/A5 must be detected as holes (only 2 solid panels)"
+        );
+        assert!(
+            gt.hinges.iter().all(|h| !gt.faces[h.face_a].is_hole && !gt.faces[h.face_b].is_hole),
+            "No FoldHinge may remain attached to a hole face"
+        );
+        let tang_mesh = build_folded_mesh_with_options(
+            &gt,
+            0.0,
+            2.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions::default(),
+        );
+        for hole_c in [Vec2::new(103.0, 50.0), Vec2::new(103.0, 150.0)] {
+            assert!(gt.face_at_point(hole_c).is_none());
+            let hits = tang_mesh.tris.iter().any(|t| {
+                if t.is_edge {
+                    return false;
+                }
+                let a = Vec2::new(t.a.x, t.a.y);
+                let b = Vec2::new(t.b.x, t.b.y);
+                let c = Vec2::new(t.c.x, t.c.y);
+                tri_cross_2d(a, b, c).abs() > 1e-4 && pt_in_tri_2d(hole_c, a, b, c)
+            });
+            assert!(
+                !hits,
+                "3D mesh must NOT render cardboard inside crease-tangent hole at {hole_c:?}!"
+            );
+        }
     }
 
     #[test]
