@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::fs;
-use std::path::Path;
 
 use crate::model::{BezierNode, BezierPath, Document, StrokeKind, Vec2};
 
@@ -9,15 +7,7 @@ use crate::model::{BezierNode, BezierPath, Document, StrokeKind, Vec2};
 // PROJECT SAVE / LOAD (.tv2.json)
 // ============================================================================
 
-pub fn save_project_json(doc: &Document, path: &Path) -> Result<(), String> {
-    let data = serde_json::to_string_pretty(doc).map_err(|e| format!("Error serializando proyecto: {e}"))?;
-    fs::write(path, data).map_err(|e| format!("Error escribiendo archivo: {e}"))
-}
-
-pub fn load_project_json(path: &Path) -> Result<Document, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("Error leyendo archivo: {e}"))?;
-    let mut doc: Document =
-        serde_json::from_str(&text).map_err(|e| format!("Archivo de proyecto inválido: {e}"))?;
+pub fn normalize_project(doc: &mut Document) {
     // Normalize legacy default Cut (#009ee3) / Fold (#e5007d) explicit stroke_color to None
     // so loaded projects seamlessly adopt the updated standard palette.
     for s in &mut doc.segments {
@@ -35,7 +25,6 @@ pub fn load_project_json(path: &Path) -> Result<Document, String> {
         }
     }
     doc.mark_changed();
-    Ok(doc)
 }
 
 // ============================================================================
@@ -248,9 +237,9 @@ pub fn export_printable_html(doc: &Document) -> String {
 
 fn extract_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
-    let needle = format!("{name}=");
+    let needle = name;
     let mut start = 0;
-    while let Some(pos) = tag[start..].find(&needle) {
+    while let Some(pos) = tag[start..].find(needle) {
         let abs = start + pos;
         let prev_ok = abs == 0
             || matches!(
@@ -258,7 +247,11 @@ fn extract_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
                 b' ' | b'\t' | b'\n' | b'\r' | b'<'
             );
         if prev_ok {
-            let after = &tag[abs + needle.len()..];
+            let suffix = tag[abs + needle.len()..].trim_start();
+            let Some(after) = suffix.strip_prefix('=').map(str::trim_start) else {
+                start = abs + needle.len();
+                continue;
+            };
             let quote = after.chars().next()?;
             if quote == '"' || quote == '\'' {
                 let rest = &after[1..];
@@ -290,6 +283,9 @@ fn parse_length_mm(s: &str) -> Option<f64> {
 
 fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
     let hex = s.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -714,12 +710,60 @@ struct ParsedSvgSubpath {
     has_curves: bool,
 }
 
-fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
+/// Convert an SVG endpoint arc into cubic spans of at most 90 degrees.
+/// Work in unit-circle space so the same construction covers rotated ellipses.
+fn append_svg_arc(nodes: &mut Vec<BezierNode>, end: Vec2, radii: Vec2, degrees: f64, large: bool, sweep: bool) {
+    let Some(start) = nodes.last().map(|n| n.anchor) else { return };
+    if start == end {
+        return;
+    }
+    let (mut rx, mut ry) = (radii.x.abs(), radii.y.abs());
+    if rx == 0.0 || ry == 0.0 {
+        nodes.push(BezierNode { anchor: end, handle_in: None, handle_out: None });
+        return;
+    }
+    let phi = degrees.to_radians();
+    let half = ((start - end) * 0.5).rotate_around(Vec2::ZERO, -phi);
+    let mut u = Vec2::new(half.x / rx, half.y / ry);
+    let scale = u.len().max(1.0);
+    rx *= scale;
+    ry *= scale;
+    u = u * (1.0 / scale);
+    let side = if large == sweep { -1.0 } else { 1.0 };
+    let offset = Vec2::new(u.y, -u.x) * (side * (1.0 / u.len_sq() - 1.0).max(0.0).sqrt());
+    let transform = |p: Vec2| Vec2::new(rx * p.x, ry * p.y).rotate_around(Vec2::ZERO, phi);
+    let center = start.mid(end) + transform(offset);
+    let a = u - offset;
+    let b = u * -1.0 - offset;
+    let mut angle = a.y.atan2(a.x);
+    let mut delta = a.cross(b).atan2(a.dot(b));
+    if sweep && delta < 0.0 {
+        delta += 2.0 * PI;
+    } else if !sweep && delta > 0.0 {
+        delta -= 2.0 * PI;
+    }
+    let spans = ((delta.abs() / (PI * 0.5)).ceil() as usize).clamp(1, 4);
+    let step = delta / spans as f64;
+    let k = (4.0 / 3.0) * (step / 4.0).tan();
+    let tangent = |t: f64| transform(Vec2::new(-t.sin(), t.cos())) * k;
+    for i in 1..=spans {
+        if let Some(node) = nodes.last_mut() {
+            node.handle_out = Some(node.anchor + tangent(angle));
+        }
+        angle += step;
+        let anchor = if i == spans { end } else { center + transform(Vec2::new(angle.cos(), angle.sin())) };
+        nodes.push(BezierNode { anchor, handle_in: Some(anchor - tangent(angle)), handle_out: None });
+    }
+}
+
+fn parse_svg_path_subpaths(d: &str) -> Result<Vec<ParsedSvgSubpath>, String> {
     let mut subpaths: Vec<ParsedSvgSubpath> = Vec::new();
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ch in d.chars() {
-        if ch.is_ascii_alphabetic() {
+        if matches!(ch, 'e' | 'E') && !cur.is_empty() {
+            cur.push(ch);
+        } else if ch.is_ascii_alphabetic() {
             if !cur.is_empty() {
                 tokens.push(std::mem::take(&mut cur));
             }
@@ -728,7 +772,9 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
             if !cur.is_empty() {
                 tokens.push(std::mem::take(&mut cur));
             }
-        } else if (ch == '-' || ch == '+') && !cur.is_empty() && !cur.ends_with('e') && !cur.ends_with('E') {
+        } else if (ch == '.' && cur.contains('.'))
+            || ((ch == '-' || ch == '+') && !cur.is_empty() && !cur.ends_with(['e', 'E']))
+        {
             tokens.push(std::mem::take(&mut cur));
             cur.push(ch);
         } else {
@@ -739,6 +785,10 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
         tokens.push(cur);
     }
 
+    if tokens.iter().any(|t| !(t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic())
+        && !t.parse::<f64>().is_ok_and(f64::is_finite)) {
+        return Err("Coordenada no válida en el trazado SVG.".into());
+    }
     let mut i = 0usize;
     let mut cmd = ' ';
     let mut prev_cmd = ' ';
@@ -796,7 +846,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
         match cmd {
             'M' | 'm' => {
                 let (Some(x), Some(y)) = (next_f(&tokens, &mut i), next_f(&tokens, &mut i)) else {
-                    break;
+                    return Err(format!("Faltan coordenadas para la orden SVG {cmd}."));
                 };
                 flush_subpath(&mut subpaths, &mut cur_nodes, &mut cur_has_curves, false);
                 pos = if cmd == 'm' { pos + Vec2::new(x, y) } else { Vec2::new(x, y) };
@@ -811,7 +861,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
             }
             'L' | 'l' => {
                 let (Some(x), Some(y)) = (next_f(&tokens, &mut i), next_f(&tokens, &mut i)) else {
-                    break;
+                    return Err(format!("Faltan coordenadas para la orden SVG {cmd}."));
                 };
                 let nxt = if cmd == 'l' { pos + Vec2::new(x, y) } else { Vec2::new(x, y) };
                 if pos.dist(nxt) > 1e-4 {
@@ -825,7 +875,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
                 prev_cmd = cmd;
             }
             'H' | 'h' => {
-                let Some(x) = next_f(&tokens, &mut i) else { break };
+                let Some(x) = next_f(&tokens, &mut i) else { return Err(format!("Faltan coordenadas para la orden SVG {cmd}.")) };
                 let nxt = if cmd == 'h' { Vec2::new(pos.x + x, pos.y) } else { Vec2::new(x, pos.y) };
                 if pos.dist(nxt) > 1e-4 {
                     cur_nodes.push(BezierNode {
@@ -838,7 +888,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
                 prev_cmd = cmd;
             }
             'V' | 'v' => {
-                let Some(y) = next_f(&tokens, &mut i) else { break };
+                let Some(y) = next_f(&tokens, &mut i) else { return Err(format!("Faltan coordenadas para la orden SVG {cmd}.")) };
                 let nxt = if cmd == 'v' { Vec2::new(pos.x, pos.y + y) } else { Vec2::new(pos.x, y) };
                 if pos.dist(nxt) > 1e-4 {
                     cur_nodes.push(BezierNode {
@@ -850,6 +900,18 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
                 pos = nxt;
                 prev_cmd = cmd;
             }
+            'A' | 'a' => {
+                let (Some(rx), Some(ry), Some(rotation), Some(large), Some(sweep), Some(x), Some(y)) = (
+                    next_f(&tokens, &mut i), next_f(&tokens, &mut i), next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i), next_f(&tokens, &mut i),
+                    next_f(&tokens, &mut i), next_f(&tokens, &mut i),
+                ) else { return Err("Arco SVG incompleto.".into()) };
+                let end = if cmd == 'a' { pos + Vec2::new(x, y) } else { Vec2::new(x, y) };
+                append_svg_arc(&mut cur_nodes, end, Vec2::new(rx, ry), rotation, large != 0.0, sweep != 0.0);
+                cur_has_curves |= rx != 0.0 && ry != 0.0;
+                pos = end;
+                prev_cmd = cmd;
+            }
             'C' | 'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
                     next_f(&tokens, &mut i),
@@ -859,7 +921,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
                     next_f(&tokens, &mut i),
                     next_f(&tokens, &mut i),
                 ) else {
-                    break;
+                    return Err(format!("Faltan coordenadas para la orden SVG {cmd}."));
                 };
                 let (c1, c2, p3) = if cmd == 'c' {
                     (pos + Vec2::new(x1, y1), pos + Vec2::new(x2, y2), pos + Vec2::new(x3, y3))
@@ -886,7 +948,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
                     next_f(&tokens, &mut i),
                     next_f(&tokens, &mut i),
                 ) else {
-                    break;
+                    return Err(format!("Faltan coordenadas para la orden SVG {cmd}."));
                 };
                 let c1 = if matches!(prev_cmd, 'C' | 'c' | 'S' | 's') {
                     pos * 2.0 - last_cubic_c2
@@ -918,7 +980,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
                     next_f(&tokens, &mut i),
                     next_f(&tokens, &mut i),
                 ) else {
-                    break;
+                    return Err(format!("Faltan coordenadas para la orden SVG {cmd}."));
                 };
                 let (q1, p2) = if cmd == 'q' {
                     (pos + Vec2::new(x1, y1), pos + Vec2::new(x2, y2))
@@ -942,7 +1004,7 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
             }
             'T' | 't' => {
                 let (Some(x2), Some(y2)) = (next_f(&tokens, &mut i), next_f(&tokens, &mut i)) else {
-                    break;
+                    return Err(format!("Faltan coordenadas para la orden SVG {cmd}."));
                 };
                 let q1 = if matches!(prev_cmd, 'Q' | 'q' | 'T' | 't') {
                     pos * 2.0 - last_quad_c
@@ -965,13 +1027,11 @@ fn parse_svg_path_subpaths(d: &str) -> Vec<ParsedSvgSubpath> {
                 pos = p2;
                 prev_cmd = cmd;
             }
-            _ => {
-                i += 1;
-            }
+            _ => return Err(format!("Orden de trazado SVG no válida: {cmd}.")),
         }
     }
     flush_subpath(&mut subpaths, &mut cur_nodes, &mut cur_has_curves, false);
-    subpaths
+    Ok(subpaths)
 }
 
 pub fn import_svg(svg_text: &str) -> Result<Document, String> {
@@ -1113,17 +1173,24 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                     raw_segs.push((*pts.last().unwrap(), pts[0], kind, stroke_col));
                 }
             }
-        } else if trimmed.starts_with("<circle") {
+        } else if trimmed.starts_with("<circle") || trimmed.starts_with("<ellipse") {
             let cx = extract_attr(trimmed, "cx").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
             let cy = extract_attr(trimmed, "cy").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
-            let r = extract_attr(trimmed, "r").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
-            if r > 0.0 {
-                let steps = 48usize;
+            let radius = |name| extract_attr(trimmed, name).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let (rx, ry) = if trimmed.starts_with("<circle") {
+                (radius("r"), radius("r"))
+            } else {
+                (radius("rx"), radius("ry"))
+            };
+            if rx > 0.0 && ry > 0.0 {
+                let center = to_mm(Vec2::new(cx, cy));
+                let r = center.dist(to_mm(Vec2::new(cx + rx, cy))).min(center.dist(to_mm(Vec2::new(cx, cy + ry))));
+                let steps = crate::geometry::circle_steps(r, 48);
                 for k in 0..steps {
                     let a0 = (k as f64) * 2.0 * PI / (steps as f64);
                     let a1 = ((k + 1) as f64) * 2.0 * PI / (steps as f64);
-                    let p1 = to_mm(Vec2::new(cx + r * a0.cos(), cy + r * a0.sin()));
-                    let p2 = to_mm(Vec2::new(cx + r * a1.cos(), cy + r * a1.sin()));
+                    let p1 = to_mm(Vec2::new(cx + rx * a0.cos(), cy + ry * a0.sin()));
+                    let p2 = to_mm(Vec2::new(cx + rx * a1.cos(), cy + ry * a1.sin()));
                     if p1.dist(p2) > 0.02 {
                         raw_segs.push((p1, p2, kind, stroke_col));
                     }
@@ -1131,7 +1198,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
             }
         } else if trimmed.starts_with("<path") {
             if let Some(d) = extract_attr(trimmed, "d") {
-                for sp in parse_svg_path_subpaths(d) {
+                for sp in parse_svg_path_subpaths(d)? {
                     if sp.has_curves {
                         let scaled_nodes: Vec<BezierNode> = sp
                             .nodes
@@ -1163,6 +1230,14 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
         return Err("No se encontraron trazos vectoriales en el archivo SVG.".into());
     }
 
+    let invalid = |p: Vec2| !p.x.is_finite() || !p.y.is_finite();
+    if raw_segs.iter().any(|&(a, b, _, _)| invalid(a) || invalid(b))
+        || raw_beziers.iter().any(|(nodes, ..)| nodes.iter().any(|n| {
+            invalid(n.anchor) || n.handle_in.is_some_and(invalid) || n.handle_out.is_some_and(invalid)
+        }))
+    {
+        return Err("El SVG contiene coordenadas fuera de rango.".into());
+    }
     // Flip Y (SVG +Y down -> CAD +Y up) and center around (0, 0)
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -1212,6 +1287,9 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
         crate::geometry::rebuild_bezier_segments(&mut doc, bp_id);
     }
 
+    if doc.segments.is_empty() {
+        return Err("El SVG no contiene trazos de longitud válida.".into());
+    }
     Ok(doc)
 }
 
@@ -1293,6 +1371,60 @@ fn dxf_kind(layer: &str, color: i32, linetype: &str) -> StrokeKind {
     }
 }
 
+fn dxf_unit_scale(pairs: &[(i32, &str)]) -> Result<f64, String> {
+    let code = pairs.windows(2).find_map(|p| match p {
+        [(9, "$INSUNITS"), (70, unit)] => Some(*unit),
+        _ => None,
+    });
+    match code {
+        None | Some("0" | "4") => Ok(1.0), // Legacy files without a unit use mm.
+        Some("1") => Ok(25.4),
+        Some("2") => Ok(304.8),
+        Some("3") => Ok(1_609_344.0),
+        Some("5") => Ok(10.0),
+        Some("6") => Ok(1000.0),
+        Some("7") => Ok(1_000_000.0),
+        Some("8") => Ok(0.0000254),
+        Some("9") => Ok(0.0254),
+        Some("10") => Ok(914.4),
+        Some("11") => Ok(1e-7),
+        Some("12") => Ok(1e-6),
+        Some("13") => Ok(0.001),
+        Some("14") => Ok(100.0),
+        Some("15") => Ok(10_000.0),
+        Some("16") => Ok(100_000.0),
+        Some(unit) => Err(format!("Unidad DXF no admitida ($INSUNITS = {unit}).")),
+    }
+}
+
+// A bulge belongs to the starting vertex of a span, including the closing span.
+// Its signed value is tan(sweep/4). Sample with at most 5 degrees per chord.
+fn add_dxf_polyline(doc: &mut Document, pts: &[(Vec2, f64)], closed: bool, kind: StrokeKind) {
+    if pts.len() < 2 {
+        return;
+    }
+    let count = if closed { pts.len() } else { pts.len() - 1 };
+    for i in 0..count {
+        let (a, bulge) = pts[i];
+        let b = pts[(i + 1) % pts.len()].0;
+        if bulge.abs() < 1e-10 || a == b {
+            doc.add_segment(a, b, kind, None, None);
+            continue;
+        }
+        let chord = b - a;
+        let center = a.mid(b) + Vec2::new(-chord.y, chord.x) * (0.25 * (1.0 / bulge - bulge));
+        let sweep = 4.0 * bulge.atan();
+        let max_steps = ((sweep.abs() * a.dist(center) / 0.052).floor() as usize).max(1);
+        let steps = ((sweep.abs().to_degrees() / 5.0).ceil() as usize).clamp(1, max_steps);
+        let mut start = a;
+        for k in 1..=steps {
+            let end = if k == steps { b } else { a.rotate_around(center, sweep * k as f64 / steps as f64) };
+            doc.add_segment(start, end, kind, None, None);
+            start = end;
+        }
+    }
+}
+
 pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
     let lines: Vec<&str> = dxf_text.lines().map(|l| l.trim()).collect();
     let mut pairs: Vec<(i32, &str)> = Vec::with_capacity(lines.len() / 2);
@@ -1307,6 +1439,11 @@ pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
     }
 
     let mut doc = Document::new();
+    let scale = dxf_unit_scale(&pairs)?;
+    let number = |s: &str, factor: f64| {
+        s.parse::<f64>().ok().map(|v| v * factor).filter(|v| v.is_finite())
+            .ok_or_else(|| format!("Valor numérico no válido en el DXF: {s}"))
+    };
     let mut in_entities = false;
     let mut idx = 0usize;
 
@@ -1345,10 +1482,10 @@ pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
                             8 => layer = v,
                             6 => linetype = v,
                             62 => color = v.parse().unwrap_or(0),
-                            10 => x1 = v.parse().unwrap_or(0.0),
-                            20 => y1 = v.parse().unwrap_or(0.0),
-                            11 => x2 = v.parse().unwrap_or(0.0),
-                            21 => y2 = v.parse().unwrap_or(0.0),
+                            10 => x1 = number(v, scale)?,
+                            20 => y1 = number(v, scale)?,
+                            11 => x2 = number(v, scale)?,
+                            21 => y2 = number(v, scale)?,
                             _ => {}
                         }
                         idx += 1;
@@ -1359,10 +1496,10 @@ pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
                         doc.add_segment(p1, p2, dxf_kind(layer, color, linetype), None, None);
                     }
                 }
-                "LWPOLYLINE" => {
-                    let mut pts: Vec<Vec2> = Vec::new();
-                    let mut cur_x: Option<f64> = None;
+                "LWPOLYLINE" | "POLYLINE" => {
+                    let mut pts: Vec<(Vec2, f64)> = Vec::new();
                     let mut flags = 0i32;
+                    let mut pending = None;
                     while idx < pairs.len() && pairs[idx].0 != 0 {
                         let (c, v) = pairs[idx];
                         match c {
@@ -1370,76 +1507,41 @@ pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
                             6 => linetype = v,
                             62 => color = v.parse().unwrap_or(0),
                             70 => flags = v.parse().unwrap_or(0),
-                            10 => cur_x = v.parse().ok(),
-                            20 => {
-                                if let (Some(x), Ok(y)) = (cur_x.take(), v.parse::<f64>()) {
-                                    pts.push(Vec2::new(x, y));
+                            10 if entity == "LWPOLYLINE" => pending = Some(number(v, scale)?),
+                            20 if entity == "LWPOLYLINE" => {
+                                let x = pending.take().ok_or("Vértice DXF sin coordenada X.")?;
+                                pts.push((Vec2::new(x, number(v, scale)?), 0.0));
+                            }
+                            42 => {
+                                if let Some(last) = pts.last_mut() {
+                                    last.1 = number(v, 1.0)?;
                                 }
                             }
                             _ => {}
                         }
                         idx += 1;
                     }
-                    let kind = dxf_kind(layer, color, linetype);
-                    for w in pts.windows(2) {
-                        if w[0].dist(w[1]) > 0.05 {
-                            doc.add_segment(w[0], w[1], kind, None, None);
-                        }
+                    if pending.is_some() {
+                        return Err("Vértice DXF sin coordenada Y.".into());
                     }
-                    if (flags & 1) != 0 && pts.len() >= 3 {
-                        let last = *pts.last().unwrap();
-                        if last.dist(pts[0]) > 0.05 {
-                            doc.add_segment(last, pts[0], kind, None, None);
-                        }
-                    }
-                }
-                "POLYLINE" => {
-                    let mut flags = 0i32;
-                    while idx < pairs.len() && pairs[idx].0 != 0 {
-                        let (c, v) = pairs[idx];
-                        match c {
-                            8 => layer = v,
-                            6 => linetype = v,
-                            62 => color = v.parse().unwrap_or(0),
-                            70 => flags = v.parse().unwrap_or(0),
-                            _ => {}
-                        }
-                        idx += 1;
-                    }
-                    let mut pts: Vec<Vec2> = Vec::new();
-                    while idx < pairs.len() {
-                        if pairs[idx].0 == 0 && pairs[idx].1 == "SEQEND" {
+                    if entity == "POLYLINE" {
+                        while pairs.get(idx) == Some(&(0, "VERTEX")) {
                             idx += 1;
-                            break;
-                        }
-                        if pairs[idx].0 == 0 && pairs[idx].1 == "VERTEX" {
-                            idx += 1;
-                            let (mut vx, mut vy) = (0.0, 0.0);
+                            let (mut x, mut y, mut bulge) = (0.0, 0.0, 0.0);
                             while idx < pairs.len() && pairs[idx].0 != 0 {
-                                match pairs[idx].0 {
-                                    10 => vx = pairs[idx].1.parse().unwrap_or(0.0),
-                                    20 => vy = pairs[idx].1.parse().unwrap_or(0.0),
+                                let (code, value) = pairs[idx];
+                                match code {
+                                    10 => x = number(value, scale)?,
+                                    20 => y = number(value, scale)?,
+                                    42 => bulge = number(value, 1.0)?,
                                     _ => {}
                                 }
                                 idx += 1;
                             }
-                            pts.push(Vec2::new(vx, vy));
-                        } else {
-                            idx += 1;
+                            pts.push((Vec2::new(x, y), bulge));
                         }
                     }
-                    let kind = dxf_kind(layer, color, linetype);
-                    for w in pts.windows(2) {
-                        if w[0].dist(w[1]) > 0.05 {
-                            doc.add_segment(w[0], w[1], kind, None, None);
-                        }
-                    }
-                    if (flags & 1) != 0 && pts.len() >= 3 {
-                        let last = *pts.last().unwrap();
-                        if last.dist(pts[0]) > 0.05 {
-                            doc.add_segment(last, pts[0], kind, None, None);
-                        }
-                    }
+                    add_dxf_polyline(&mut doc, &pts, flags & 1 != 0, dxf_kind(layer, color, linetype));
                 }
                 "CIRCLE" => {
                     let (mut cx, mut cy, mut r) = (0.0, 0.0, 0.0);
@@ -1449,16 +1551,16 @@ pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
                             8 => layer = v,
                             6 => linetype = v,
                             62 => color = v.parse().unwrap_or(0),
-                            10 => cx = v.parse().unwrap_or(0.0),
-                            20 => cy = v.parse().unwrap_or(0.0),
-                            40 => r = v.parse().unwrap_or(0.0),
+                            10 => cx = number(v, scale)?,
+                            20 => cy = number(v, scale)?,
+                            40 => r = number(v, scale)?,
                             _ => {}
                         }
                         idx += 1;
                     }
                     if r > 0.05 {
                         let kind = dxf_kind(layer, color, linetype);
-                        let steps = 48usize;
+                        let steps = crate::geometry::circle_steps(r, 48);
                         for k in 0..steps {
                             let a0 = (k as f64) * 2.0 * PI / (steps as f64);
                             let a1 = ((k + 1) as f64) * 2.0 * PI / (steps as f64);
@@ -1481,11 +1583,11 @@ pub fn import_dxf(dxf_text: &str) -> Result<Document, String> {
                             8 => layer = v,
                             6 => linetype = v,
                             62 => color = v.parse().unwrap_or(0),
-                            10 => cx = v.parse().unwrap_or(0.0),
-                            20 => cy = v.parse().unwrap_or(0.0),
-                            40 => r = v.parse().unwrap_or(0.0),
-                            50 => a0_deg = v.parse().unwrap_or(0.0),
-                            51 => a1_deg = v.parse().unwrap_or(0.0),
+                            10 => cx = number(v, scale)?,
+                            20 => cy = number(v, scale)?,
+                            40 => r = number(v, scale)?,
+                            50 => a0_deg = number(v, 1.0)?,
+                            51 => a1_deg = number(v, 1.0)?,
                             _ => {}
                         }
                         idx += 1;
@@ -2115,6 +2217,50 @@ pub fn export_pdf_bytes_with_notes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_rotated_ellipse_with_compact_numbers_and_relative_arc() {
+        let doc = import_svg(r#"<svg><path d = "M.5.5 a20 10 90 0 1 0 40"/></svg>"#).unwrap();
+        let nodes = &doc.bezier_paths[0].nodes;
+        assert!((nodes[0].anchor.dist(nodes.last().unwrap().anchor) - 40.0).abs() < 1e-6);
+        assert!((doc.total_cut_length_mm() - 48.442).abs() < 0.1);
+        assert!(import_svg(r#"<svg><path d="M0 0 L 10 10 A 20"/></svg>"#).is_err());
+    }
+
+    #[test]
+    fn dxf_closing_bulge_and_metric_scaling() {
+        let input = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n5\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nCREASE\n70\n1\n10\n0\n20\n0\n10\n2\n20\n0\n42\n-1\n0\nENDSEC";
+        let doc = import_dxf(input).unwrap();
+        assert!((doc.total_fold_length_mm() - (20.0 + PI * 10.0)).abs() < 0.1);
+        assert_eq!(doc.segments.last().unwrap().p2, Vec2::ZERO);
+    }
+
+    #[test]
+    fn svg_scientific_notation_and_arc() {
+        let doc = import_svg(r#"<svg><path d="M1e1 0 H3E+1 a10 10 0 0 1 20 0 h20"/></svg>"#).unwrap();
+        let expected = 40.0 + PI * 10.0;
+        assert!((doc.total_cut_length_mm() - expected).abs() < 0.1);
+    }
+
+    #[test]
+    fn dxf_units_and_bulges() {
+        for entity in [
+            "LWPOLYLINE\n10\n0\n20\n0\n42\n1\n10\n2\n20\n0",
+            "POLYLINE\n0\nVERTEX\n10\n0\n20\n0\n42\n1\n0\nVERTEX\n10\n2\n20\n0\n0\nSEQEND",
+        ] {
+            let text = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\n{entity}\n0\nENDSEC\n0\nEOF\n");
+            let doc = import_dxf(&text).unwrap();
+            assert!((doc.total_cut_length_mm() - PI * 25.4).abs() < 0.1);
+            assert!(doc.segments.iter().any(|s| s.p2.y < -25.3));
+        }
+    }
+
+    #[test]
+    fn invalid_cad_coordinates_are_rejected() {
+        assert!(import_svg(r#"<svg><line x2="Infinity"/></svg>"#).is_err());
+        assert!(import_dxf("0\nSECTION\n2\nENTITIES\n0\nLINE\n10\nNaN\n11\n10\n0\nENDSEC").is_err());
+        assert_eq!(parse_hex_color("#éa"), None);
+    }
 
     #[test]
     fn test_svg_roundtrip_1to1_mm() {

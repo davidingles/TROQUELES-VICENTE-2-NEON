@@ -717,7 +717,12 @@ pub fn load_recent_files() -> Vec<PathBuf> {
         return Vec::new();
     };
     let list: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
-    list.into_iter().take(5).map(PathBuf::from).collect()
+    list.into_iter().map(PathBuf::from)
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            ["svg", "dxf", "json"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+        }))
+        .take(5)
+        .collect()
 }
 
 pub fn record_recent_file(saved_path: &Path) -> Vec<PathBuf> {

@@ -382,8 +382,8 @@ impl Document {
 
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.snapshot());
-            self.restore_snapshot(prev);
+            let current = self.swap_snapshot(prev);
+            self.redo_stack.push(current);
             true
         } else {
             false
@@ -392,23 +392,27 @@ impl Document {
 
     pub fn redo(&mut self) -> bool {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.snapshot());
-            self.restore_snapshot(next);
+            let current = self.swap_snapshot(next);
+            self.undo_stack.push(current);
             true
         } else {
             false
         }
     }
 
-    fn restore_snapshot(&mut self, snap: DocumentSnapshot) {
-        self.segments = snap.segments;
-        self.guides = snap.guides;
-        self.bezier_paths = snap.bezier_paths;
-        self.dimensions = snap.dimensions;
-        self.fills = snap.fills;
-        self.texts = snap.texts;
-        self.next_id = snap.next_id;
+    // Transfer ownership of the current buffers instead of cloning an entire
+    // drawing every time an undo/redo step moves between the two stacks.
+    fn swap_snapshot(&mut self, mut snap: DocumentSnapshot) -> DocumentSnapshot {
+        use std::mem::swap;
+        swap(&mut self.segments, &mut snap.segments);
+        swap(&mut self.guides, &mut snap.guides);
+        swap(&mut self.bezier_paths, &mut snap.bezier_paths);
+        swap(&mut self.dimensions, &mut snap.dimensions);
+        swap(&mut self.fills, &mut snap.fills);
+        swap(&mut self.texts, &mut snap.texts);
+        swap(&mut self.next_id, &mut snap.next_id);
         self.mark_changed();
+        snap
     }
 
     pub fn add_segment(
@@ -419,7 +423,8 @@ impl Document {
         stroke_color: Option<[u8; 3]>,
         group_id: Option<u64>,
     ) -> Option<u64> {
-        if p1.dist(p2) < 0.05 {
+        let length = p1.dist(p2);
+        if !length.is_finite() || length < 0.05 {
             return None;
         }
         let id = self.alloc_id();
@@ -464,7 +469,7 @@ impl Document {
             .iter()
             .filter(|s| s.kind == StrokeKind::Cut)
             .map(|s| s.length())
-            .sum()
+            .fold(0.0, |total, length| total + length)
     }
 
     pub fn total_fold_length_mm(&self) -> f64 {
@@ -472,7 +477,7 @@ impl Document {
             .iter()
             .filter(|s| s.kind == StrokeKind::Fold)
             .map(|s| s.length())
-            .sum()
+            .fold(0.0, |total, length| total + length)
     }
 }
 

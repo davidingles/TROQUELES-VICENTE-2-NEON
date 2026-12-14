@@ -7,7 +7,7 @@ use crate::model::{Camera2D, DimensionKind, Document, StrokeKind, Vec2};
 use crate::planar::PlanarGraph;
 use crate::spatial::{SmartGuidesResult, SnapKind, SnapResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DimsMode {
     Hidden,
     Principales,
@@ -223,7 +223,7 @@ pub fn collect_visible_auto_dims(
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum PaintItemKind {
     Stroke {
         pts: Vec<Vec2>,
@@ -254,7 +254,7 @@ pub enum PaintItemKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PaintItem {
     pub kind: PaintItemKind,
     pub rgba: [u8; 4],
@@ -501,7 +501,7 @@ pub struct PhotoLayer {
     pub texture: egui::TextureHandle,
     pub orig_w: usize,
     pub orig_h: usize,
-    pub raw_rgba: Vec<u8>,
+    pub raw_rgba: Arc<[u8]>,
     pub center: Vec2,
     pub width_mm: f64,
     pub height_mm: f64,
@@ -2460,7 +2460,7 @@ pub fn draw_cad_entities(
     cam: &Camera2D,
     doc: &Document,
     selected_ids: &HashSet<u64>,
-    _dim_scale: f32,
+    spatial: &crate::spatial::SpatialIndex,
     light_canvas: bool,
 ) {
     let draw_rect = Rect::from_min_max(
@@ -2540,14 +2540,6 @@ pub fn draw_cad_entities(
     }
 
     // 6. Segments & True Smooth Circles (drawn ON TOP of dimensions & guides)
-    let circles = crate::geometry::detect_circles(doc);
-    let mut circle_seg_ids: HashSet<u64> = HashSet::new();
-    for c in &circles {
-        for &sid in &c.seg_ids {
-            circle_seg_ids.insert(sid);
-        }
-    }
-
     let margin = 10.0 / cam.zoom.max(0.05);
     let c_min_x = min_wx - margin;
     let c_max_x = max_wx + margin;
@@ -2555,7 +2547,7 @@ pub fn draw_cad_entities(
     let c_max_y = max_wy + margin;
 
     for seg in &doc.segments {
-        if circle_seg_ids.contains(&seg.id) {
+        if spatial.circle_seg_ids.contains(&seg.id) {
             continue; // Rendered below as a true mathematical GPU circle (zero facets!)
         }
         let sx_min = seg.p1.x.min(seg.p2.x);
@@ -2590,7 +2582,7 @@ pub fn draw_cad_entities(
     }
 
     // Render detected circles as TRUE smooth curves (zero straight-line facets at any zoom!)
-    for c in &circles {
+    for c in &spatial.circles {
         if c.center.x + c.radius < c_min_x
             || c.center.x - c.radius > c_max_x
             || c.center.y + c.radius < c_min_y
@@ -2601,12 +2593,7 @@ pub fn draw_cad_entities(
         let cs = cam.world_to_screen(canvas_rect, c.center);
         let r_px = (c.radius * cam.zoom) as f32;
         let is_sel = c.seg_ids.iter().any(|id| selected_ids.contains(id));
-        let rgb = c
-            .seg_ids
-            .first()
-            .and_then(|id| doc.find_segment_index(*id))
-            .map(|idx| doc.segments[idx].effective_rgb())
-            .unwrap_or_else(|| StrokeKind::Cut.default_rgb());
+        let rgb = c.rgb;
         let base_col = if light_canvas && rgb[0] > 235 && rgb[1] > 235 && rgb[2] > 235 {
             Color32::from_rgb(0x11, 0x18, 0x27)
         } else if !light_canvas && rgb[0] < 24 && rgb[1] < 24 && rgb[2] < 24 {
@@ -2650,7 +2637,7 @@ pub fn draw_snap_marker(painter: &Painter, canvas_rect: Rect, cam: &Camera2D, sn
         SnapKind::Endpoint | SnapKind::Intersection => {
             let r = Rect::from_center_size(s, EguiVec2::splat(9.0));
             p.rect_filled(r, 0.0, fill);
-            p.rect_stroke(r, 0.0, Stroke::new(1.8, col), egui::StrokeKind::Middle);
+            p.rect_stroke(r, 0.0, Stroke::new(1.8_f32, col), egui::StrokeKind::Middle);
         }
         SnapKind::Midpoint => {
             let pts = vec![
@@ -2659,7 +2646,7 @@ pub fn draw_snap_marker(painter: &Painter, canvas_rect: Rect, cam: &Camera2D, sn
                 Pos2::new(s.x, s.y + 5.5),
                 Pos2::new(s.x - 5.5, s.y),
             ];
-            p.add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.6, col)));
+            p.add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.6_f32, col)));
         }
         SnapKind::Center => {
             let pink = Color32::from_rgb(0xf4, 0x72, 0xb6);
@@ -2668,7 +2655,7 @@ pub fn draw_snap_marker(painter: &Painter, canvas_rect: Rect, cam: &Camera2D, sn
             p.line_segment([Pos2::new(s.x, s.y - 8.0), Pos2::new(s.x, s.y + 8.0)], Stroke::new(1.2_f32, pink));
         }
         SnapKind::Edge | SnapKind::Guide => {
-            p.circle(s, 4.5, fill, Stroke::new(1.5, col));
+            p.circle(s, 4.5, fill, Stroke::new(1.5_f32, col));
         }
         SnapKind::SmartGuide => {
             let pink = Color32::from_rgb(0xf4, 0x72, 0xb6);

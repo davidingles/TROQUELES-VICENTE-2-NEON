@@ -123,7 +123,12 @@ pub fn add_rectangle(
     Ok(ids)
 }
 
-/// Adds a circle (high-res 128-step curve rendered as a true GPU circle and exported as SVG/DXF CIRCLE).
+/// Use chords long enough to survive the document's 0.05 mm segment filter.
+pub fn circle_steps(radius: f64, maximum: usize) -> usize {
+    ((std::f64::consts::TAU * radius / 0.052).floor() as usize).clamp(12, maximum)
+}
+
+/// Adds a circle, rendered and exported as a true circle.
 pub fn add_circle(
     doc: &mut Document,
     center: Vec2,
@@ -134,7 +139,7 @@ pub fn add_circle(
     if !radius.is_finite() || radius < 0.1 {
         return Err("El radio debe ser mayor o igual a 0,1 mm.".into());
     }
-    let steps = 128usize;
+    let steps = circle_steps(radius, 128);
     let group_id = Some(doc.alloc_id());
     let mut ids = Vec::with_capacity(steps);
     for i in 0..steps {
@@ -1551,6 +1556,7 @@ pub struct DetectedCircle {
     pub center: Vec2,
     pub radius: f64,
     pub seg_ids: Vec<u64>,
+    pub rgb: [u8; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -1829,7 +1835,7 @@ pub fn tangent_circle_2_traces_radius(
 pub fn detect_circles(doc: &Document) -> Vec<DetectedCircle> {
     let mut circles = Vec::new();
 
-    // 1. Grouped circles (standard `add_circle` creates 48 segments with shared group_id)
+    // 1. Grouped circles (standard `add_circle` creates segments with shared group_id)
     let mut groups: HashMap<u64, Vec<&Segment>> = HashMap::new();
     for s in &doc.segments {
         if let Some(gid) = s.group_id {
@@ -1849,42 +1855,55 @@ pub fn detect_circles(doc: &Document) -> Vec<DetectedCircle> {
     let ungrouped: Vec<&Segment> = doc.segments.iter().filter(|s| s.group_id.is_none()).collect();
     if ungrouped.len() >= 12 {
         let mut visited = vec![false; ungrouped.len()];
-        let tol = 0.25_f64;
+        // Index both endpoints once instead of comparing every pair of segments.
+        const TOL: f64 = 0.25;
+        let cell = |p: Vec2| ((p.x / TOL).floor() as i64, (p.y / TOL).floor() as i64);
+        let mut cells: HashMap<_, Vec<usize>> = HashMap::with_capacity(2 * ungrouped.len());
+        for (i, s) in ungrouped.iter().enumerate() {
+            cells.entry(cell(s.p1)).or_default().push(i);
+            cells.entry(cell(s.p2)).or_default().push(i);
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
         for start in 0..ungrouped.len() {
             if visited[start] {
                 continue;
             }
-            // BFS connected component
-            let mut comp = Vec::new();
-            let mut q = VecDeque::new();
+            comp.clear();
             visited[start] = true;
             q.push_back(start);
             while let Some(u) = q.pop_front() {
-                comp.push(ungrouped[u]);
-                let su = ungrouped[u];
-                for v in 0..ungrouped.len() {
-                    if visited[v] {
-                        continue;
-                    }
-                    let sv = ungrouped[v];
-                    if su.p1.dist(sv.p1) < tol
-                        || su.p1.dist(sv.p2) < tol
-                        || su.p2.dist(sv.p1) < tol
-                        || su.p2.dist(sv.p2) < tol
-                    {
-                        visited[v] = true;
-                        q.push_back(v);
+                let s = ungrouped[u];
+                comp.push(s);
+                for p in [s.p1, s.p2] {
+                    let (x, y) = cell(p);
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            let key = (x.saturating_add(dx), y.saturating_add(dy));
+                            let Some(bucket) = cells.get(&key) else { continue };
+                            for &v in bucket {
+                                if visited[v] {
+                                    continue;
+                                }
+                                let other = ungrouped[v];
+                                if (p - other.p1).len_sq() < TOL * TOL
+                                    || (p - other.p2).len_sq() < TOL * TOL
+                                {
+                                    visited[v] = true;
+                                    q.push_back(v);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if comp.len() >= 12 {
-                if let Some(c) = fit_circle_from_segments(&comp) {
-                    circles.push(c);
-                }
+            if let Some(c) = fit_circle_from_segments(&comp) {
+                circles.push(c);
             }
         }
     }
 
+    circles.sort_unstable_by_key(|c| c.seg_ids[0]);
     circles
 }
 
@@ -1895,12 +1914,14 @@ fn fit_circle_from_segments(segs: &[&Segment]) -> Option<DetectedCircle> {
     // Check average segment length uniformity (rejects stadium handles which have long straight sides)
     let mut total_len = 0.0;
     let mut max_len = 0.0_f64;
-    let mut min_len = f64::INFINITY;
+    let rgb = segs[0].effective_rgb();
     for s in segs {
+        if s.kind != segs[0].kind || s.effective_rgb() != rgb {
+            return None;
+        }
         let l = s.length();
         total_len += l;
         max_len = max_len.max(l);
-        min_len = min_len.min(l);
     }
     let avg_len = total_len / (segs.len() as f64);
     if avg_len < 1e-4 || max_len > avg_len * 2.5 {
@@ -1922,7 +1943,7 @@ fn fit_circle_from_segments(segs: &[&Segment]) -> Option<DetectedCircle> {
         r_sum += s.p1.dist(center) + s.p2.dist(center);
     }
     let radius = r_sum / n2;
-    if !radius.is_finite() || radius < 0.2 {
+    if !radius.is_finite() || radius < 0.09999 {
         return None;
     }
 
@@ -1935,7 +1956,23 @@ fn fit_circle_from_segments(segs: &[&Segment]) -> Option<DetectedCircle> {
         }
     }
 
+    // Never close a partial cut on screen or when exporting it to a plotter.
+    // Neighbouring chords must share a vertex, irrespective of drawing direction.
+    let mut degrees = HashMap::with_capacity(segs.len());
+    for s in segs {
+        for p in [s.p1, s.p2] {
+            let key = ((p.x * 10000.0).round() as i64, (p.y * 10000.0).round() as i64);
+            *degrees.entry(key).or_insert(0usize) += 1;
+        }
+    }
+    if degrees.values().any(|&degree| degree != 2)
+        || (total_len / (std::f64::consts::TAU * radius) - 1.0).abs() > 0.025
+    {
+        return None;
+    }
+
     Some(DetectedCircle {
+        rgb,
         center,
         radius,
         seg_ids: segs.iter().map(|s| s.id).collect(),
@@ -3814,7 +3851,7 @@ pub fn align_or_distribute_selected(
 /// Analyzes all segments in `doc` and removes any exact or partial collinear overlapping
 /// segments so that no two strokes sit on top of each other (essential for physical die-making).
 /// Disjoint collinear segments are preserved untouched.
-/// Returns the number of redundant/overlapping segments removed.
+/// Returns the number of overlaps resolved, including spans split by a cut.
 pub fn clean_overlapping_segments(doc: &mut Document) -> usize {
     let orig_count = doc.segments.len();
     if orig_count < 2 {
@@ -3871,8 +3908,8 @@ pub fn clean_overlapping_segments(doc: &mut Document) -> usize {
     }
 
     let mut new_segments: Vec<Segment> = Vec::with_capacity(orig_count);
-    let mut any_changed = false;
-
+    let mut overlaps = 0;
+    let mut next_id = doc.next_id;
     for fam in families {
         if fam.members.len() == 1 {
             keep_as_is.push(fam.members[0]);
@@ -3919,96 +3956,121 @@ pub fn clean_overlapping_segments(doc: &mut Document) -> usize {
             continue;
         }
 
-        // Merge overlapping intervals into single clean non-overlapping segments
-        any_changed = true;
-        let mut cur_start = intervals[0].0;
-        let mut cur_end = intervals[0].1;
-        let mut cur_rep = intervals[0].2;
-        let mut cur_merged = false;
-
-        let push_span = |out: &mut Vec<Segment>,
-                         doc_segs: &[Segment],
-                         origin: Vec2,
-                         dir: Vec2,
-                         t0: f64,
-                         t1: f64,
-                         rep_idx: usize,
-                         merged: bool| {
-            let rep = &doc_segs[rep_idx];
-            if !merged {
-                out.push(rep.clone());
-            } else {
-                let p1 = origin.add(dir.scale(t0));
-                let p2 = origin.add(dir.scale(t1));
-                if p1.dist(p2) >= 0.05 {
-                    out.push(Segment {
-                        id: rep.id,
-                        p1,
-                        p2,
-                        kind: rep.kind,
-                        stroke_color: rep.stroke_color,
-                        group_id: rep.group_id,
-                    });
+        // First merge like strokes. Where a cut and a crease overlap, only
+        // their common span is a cut. Preserve both tails of the crease.
+        let mut cuts: Vec<(f64, f64, usize)> = Vec::new();
+        let mut folds: Vec<(f64, f64, usize)> = Vec::new();
+        for (start, end, idx) in intervals {
+            let spans = match doc.segments[idx].kind {
+                StrokeKind::Cut => &mut cuts,
+                StrokeKind::Fold => &mut folds,
+            };
+            if let Some(last) = spans.last_mut() {
+                if start < last.1 - overlap_tol {
+                    last.1 = last.1.max(end);
+                    overlaps += 1;
+                    continue;
                 }
             }
-        };
-
-        for &(t0, t1, idx) in &intervals[1..] {
-            if t0 < cur_end - overlap_tol {
-                // Overlapping! Keep Cut priority if one is Cut and the other is Fold
-                if doc.segments[cur_rep].kind == StrokeKind::Fold
-                    && doc.segments[idx].kind == StrokeKind::Cut
-                {
-                    cur_rep = idx;
-                }
-                if t1 > cur_end + 1e-4 {
-                    cur_end = t1;
-                    cur_merged = true;
-                }
-            } else {
-                push_span(
-                    &mut new_segments,
-                    &doc.segments,
-                    fam.origin,
-                    fam.dir,
-                    cur_start,
-                    cur_end,
-                    cur_rep,
-                    cur_merged,
-                );
-                cur_start = t0;
-                cur_end = t1;
-                cur_rep = idx;
-                cur_merged = false;
-            }
+            spans.push((start, end, idx));
         }
-        push_span(
-            &mut new_segments,
-            &doc.segments,
-            fam.origin,
-            fam.dir,
-            cur_start,
-            cur_end,
-            cur_rep,
-            cur_merged,
-        );
+        let mut emit = |start: f64, end: f64, idx: usize, split: bool| {
+            if end - start < 0.05 {
+                return;
+            }
+            let mut s = doc.segments[idx].clone();
+            let t1 = (s.p1 - fam.origin).dot(fam.dir);
+            let t2 = (s.p2 - fam.origin).dot(fam.dir);
+            if !split && start == t1.min(t2) && end == t1.max(t2) {
+                new_segments.push(s);
+                return;
+            }
+            let a = fam.origin + fam.dir * start;
+            let b = fam.origin + fam.dir * end;
+            if (s.p2 - s.p1).dot(fam.dir) >= 0.0 {
+                (s.p1, s.p2) = (a, b);
+            } else {
+                (s.p1, s.p2) = (b, a);
+            }
+            if split {
+                s.id = next_id;
+                next_id += 1;
+            }
+            new_segments.push(s);
+        };
+        for &(start, end, idx) in &cuts {
+            emit(start, end, idx, false);
+        }
+        let mut first_cut = 0;
+        for (mut start, end, idx) in folds {
+            while first_cut < cuts.len() && cuts[first_cut].1 <= start {
+                first_cut += 1;
+            }
+            let mut split = false;
+            for &(a, b, _) in &cuts[first_cut..] {
+                if a >= end {
+                    break;
+                }
+                if end.min(b) - start.max(a) <= overlap_tol {
+                    continue;
+                }
+                if a - start >= 0.05 {
+                    emit(start, a, idx, split);
+                    split = true;
+                }
+                start = b;
+                overlaps += 1;
+                if start >= end {
+                    break;
+                }
+            }
+            emit(start, end, idx, split);
+        }
     }
 
     for idx in keep_as_is {
         new_segments.push(doc.segments[idx].clone());
     }
 
-    let removed = orig_count.saturating_sub(new_segments.len());
-    if any_changed || removed > 0 {
+    let changes = overlaps.max(orig_count.saturating_sub(new_segments.len()));
+    if changes > 0 {
+        doc.push_undo();
+        doc.next_id = next_id;
         doc.segments = new_segments;
         doc.mark_changed();
     }
-    removed
+    changes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_and_incomplete_circles() {
+        for r in [0.1, 0.3, 0.5, 1.0, 10.0] {
+            let mut doc = Document::new();
+            let ids = add_circle(&mut doc, Vec2::new(-1.0, 0.0), r, StrokeKind::Cut, None).unwrap();
+            assert!(ids.len() >= 12, "radio {r}");
+            let circles = detect_circles(&doc);
+            assert_eq!(circles.len(), 1);
+            assert!((circles[0].radius - r).abs() < 1e-6);
+            for s in &mut doc.segments {
+                s.group_id = None;
+            }
+            assert_eq!(detect_circles(&doc).len(), 1);
+            doc.segments.pop();
+            assert!(detect_circles(&doc).is_empty(), "arco abierto de radio {r}");
+        }
+    }
+
+    #[test]
+    fn mixed_circle_keeps_cut_and_crease_distinct() {
+        let mut doc = Document::new();
+        add_circle(&mut doc, Vec2::ZERO, 10.0, StrokeKind::Cut, None).unwrap();
+        doc.segments[0].kind = StrokeKind::Fold;
+        assert!(detect_circles(&doc).is_empty());
+    }
 
     #[test]
     fn rdp_simplifies_collinear_freehand_points() {
@@ -4588,6 +4650,24 @@ mod tests {
             }).fold(f64::INFINITY, f64::min);
             assert!(min_x.abs() < 1e-6, "Expected left-aligned min_x = 0, got {min_x}");
         }
+    }
+
+    #[test]
+    fn cut_inside_crease_keeps_both_tails_and_undo_history() {
+        let mut doc = Document::new();
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::ZERO, StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(40.0, 0.0), Vec2::new(60.0, 0.0), StrokeKind::Cut, None, None);
+        let before = doc.snapshot();
+        assert_eq!(clean_overlapping_segments(&mut doc), 1);
+        assert_eq!(doc.segments.iter().map(|s| s.id).collect::<HashSet<_>>().len(), 3);
+        assert_eq!(doc.total_cut_length_mm(), 20.0);
+        assert_eq!(doc.total_fold_length_mm(), 80.0);
+        let after = doc.snapshot();
+        assert_eq!(clean_overlapping_segments(&mut doc), 0);
+        assert!(doc.undo());
+        assert_eq!(doc.snapshot(), before);
+        assert!(doc.redo());
+        assert_eq!(doc.snapshot(), after);
     }
 
     #[test]

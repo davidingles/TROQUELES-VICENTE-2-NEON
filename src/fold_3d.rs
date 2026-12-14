@@ -252,7 +252,7 @@ fn axis_angle_quat(axis: [f64; 3], angle_rad: f64) -> [f32; 4] {
     [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum BoardMaterial {
     /// Blanco por fuera y por dentro
     WhiteWhite,
@@ -310,6 +310,52 @@ pub struct ArtworkTransform {
     pub flip_y: bool,
 }
 
+/// A single keyframe on a fold's timeline: normalized time `t` (`0.0..=1.0`) and signed angle (`-180.0..=180.0`).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FoldKeyframe {
+    pub t: f64,
+    pub angle_deg: f64,
+}
+
+/// Multi-keyframe animation track for a single foldable panel / hinge:
+/// allows overlapping folds (one fold starting before another finishes) and multi-stage fold curves.
+#[derive(Debug, Clone, Copy)]
+pub struct FoldKeyframeTrack<'a> {
+    pub face_id: usize,
+    pub keyframes: &'a [FoldKeyframe],
+}
+
+/// Evaluates a sorted list of `FoldKeyframe`s at normalized timeline position `t_norm` (`0.0..=1.0`).
+/// - Before the first keyframe: holds `keyframes[0].angle_deg`.
+/// - After the last keyframe: holds `keyframes[last].angle_deg`.
+/// - Between adjacent keyframes: linearly interpolates `angle_deg`.
+pub fn eval_keyframes_deg(keyframes: &[FoldKeyframe], t_norm: f64) -> f64 {
+    if keyframes.is_empty() {
+        return 0.0;
+    }
+    let t = t_norm.clamp(0.0, 1.0);
+    if keyframes.len() == 1 || t <= keyframes[0].t {
+        return keyframes[0].angle_deg;
+    }
+    let last = &keyframes[keyframes.len() - 1];
+    if t >= last.t {
+        return last.angle_deg;
+    }
+    for w in keyframes.windows(2) {
+        let k0 = w[0];
+        let k1 = w[1];
+        if t >= k0.t && t <= k1.t {
+            let span = k1.t - k0.t;
+            if span.abs() < 1e-6 {
+                return k1.angle_deg;
+            }
+            let u = ((t - k0.t) / span).clamp(0.0, 1.0);
+            return k0.angle_deg + (k1.angle_deg - k0.angle_deg) * u;
+        }
+    }
+    last.angle_deg
+}
+
 /// Per-fold keyframe track: lets the user specify when a specific fold starts & ends
 /// on the 0..1 timeline, plus its initial and final/maximum angle in degrees (-180..=180).
 #[derive(Debug, Clone, Copy)]
@@ -335,6 +381,8 @@ pub struct FoldOptions<'a> {
     pub base_angles_rad: &'a [(usize, f64)],
     /// Optional explicit per-face timeline tracks (start/end time + start/end angle in degrees).
     pub fold_tracks: &'a [FoldTrackSpec],
+    /// Optional multi-keyframe per-face animation tracks supporting overlapping keyframes.
+    pub keyframe_tracks: &'a [FoldKeyframeTrack<'a>],
     /// Optional per-face maximum angle caps `(face_id, max_abs_deg)` in degrees (`0.0..=180.0`):
     /// prevents a face from folding beyond its locked maximum angle even if the slider advances further.
     pub max_caps_deg: &'a [(usize, f64)],
@@ -398,16 +446,36 @@ pub fn compute_current_face_angles(
         1
     };
 
+    let has_keyframe_tracks = !opts.keyframe_tracks.is_empty();
     let mut raw_angles = vec![0.0_f64; n_faces];
     for fid in 0..n_faces {
         // Skip fold_root unless the user explicitly chose a different Apoyo AND explicitly
         // targeted fold_root (e.g. set Apoyo first, then clicked canonical base to fold it).
         let explicit_on_root = fid == fold_root
             && support_root != fold_root
-            && (opts.fold_tracks.iter().any(|t| t.face_id == fid)
-                || opts.fold_order.contains(&fid)
-                || opts.manual_faces.is_some_and(|m| m.contains(&fid)));
+            && if has_keyframe_tracks {
+                opts.keyframe_tracks.iter().any(|t| t.face_id == fid)
+            } else {
+                opts.fold_tracks.iter().any(|t| t.face_id == fid)
+                    || opts.fold_order.contains(&fid)
+                    || opts.manual_faces.is_some_and(|m| m.contains(&fid))
+            };
         if fid == fold_root && !explicit_on_root {
+            continue;
+        }
+        // 0. Explicit multi-keyframe animation track (supports overlapping folds & arbitrary keyframes)
+        if let Some(ktr) = opts.keyframe_tracks.iter().find(|t| t.face_id == fid) {
+            let t_norm = (global_p * 0.5).clamp(0.0, 1.0);
+            let mut deg = eval_keyframes_deg(ktr.keyframes, t_norm).clamp(-180.0, 180.0);
+            if let Some(cap) = cap_map[fid] {
+                deg = deg.clamp(-cap, cap);
+            }
+            raw_angles[fid] = deg.to_radians();
+            continue;
+        }
+        // When explicit keyframe tracks are active, non-track faces NEVER auto-fold from slider/order!
+        if has_keyframe_tracks {
+            raw_angles[fid] = base_angle_map[fid];
             continue;
         }
         // 1. Explicit per-fold keyframe track (start/end % on 0..1 timeline, start/end ° up to ±180°)
@@ -509,7 +577,9 @@ pub fn compute_current_face_angles(
             let mut cur = support_root;
             while let Some(p) = parent[cur] {
                 if p == fold_root {
-                    if raw_angles[cur].abs() < 1e-6 {
+                    let cur_has_track = opts.keyframe_tracks.iter().any(|t| t.face_id == cur)
+                        || opts.fold_tracks.iter().any(|t| t.face_id == cur);
+                    if !cur_has_track && raw_angles[cur].abs() < 1e-6 {
                         raw_angles[cur] = raw_angles[fold_root];
                     }
                     break;
@@ -529,10 +599,210 @@ pub fn compute_current_face_angles(
     out
 }
 
+/// 2D kinematic tree hinge link between a stationary parent face and a moving child face
+/// relative to the active `Apoyo` (`support_root`), paired with its `canonical_face_id` in `fold_root`'s tree.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanarHingeLink {
+    pub parent_face_id: usize,
+    pub child_face_id: usize,
+    pub canonical_face_id: usize,
+    pub p1_2d: Vec2,
+    pub p2_2d: Vec2,
+    pub mid_2d: Vec2,
+}
+
+/// 3D geometric & kinematic descriptor of a fold crease (hinge rotation axis) in the current 3D pose.
+#[derive(Debug, Clone, Copy)]
+pub struct Hinge3D {
+    /// Face on the stationary (`Apoyo`) side of this hinge.
+    pub parent_face_id: usize,
+    /// Face on the moving side of this hinge (away from `Apoyo`).
+    pub child_face_id: usize,
+    /// Canonical face ID in `fold_root`'s spanning tree (matches `FoldOptions` face IDs).
+    pub canonical_face_id: usize,
+    /// 2D midpoint of the crease in dieline coordinates (for persistent hinge identification).
+    pub mid_2d: Vec2,
+    /// 3D start point of the full merged crease axis in current world coordinates.
+    pub p1_3d: Vec3,
+    /// 3D end point of the full merged crease axis in current world coordinates.
+    pub p2_3d: Vec3,
+    /// 3D midpoint of the crease axis (`(p1_3d + p2_3d) * 0.5`) — exact Blender gizmo origin on the axis!
+    pub pivot_3d: Vec3,
+    /// Unit 3D rotation axis vector oriented so `+angle` folds in the positive valley direction.
+    pub axis_3d: Vec3,
+    /// Unit 3D vector perpendicular to `axis_3d` lying in `parent_face_id`'s plane (the `0°` rest direction).
+    pub ref_zero_dir_3d: Vec3,
+    /// Unit 3D vector perpendicular to `axis_3d` lying in `child_face_id`'s plane (current folded direction).
+    pub child_dir_3d: Vec3,
+    /// Current signed dihedral fold angle in degrees (`-180.0 ..= 180.0`).
+    pub current_angle_deg: f64,
+}
+
+/// Computes the canonical kinematic hinge spanning tree of `planar` and orients every active fold hinge
+/// relative to `support_root_opt` (falling back to `planar.base_face_id`), merging split collinear crease segments.
+pub fn compute_hinge_links(
+    planar: &PlanarGraph,
+    support_root_opt: Option<usize>,
+) -> Vec<PlanarHingeLink> {
+    let n_faces = planar.faces.len();
+    if n_faces <= 1 || planar.hinges.is_empty() {
+        return Vec::new();
+    }
+    let fold_root = planar.base_face_id.unwrap_or(0).min(n_faces - 1);
+    let support_root = support_root_opt
+        .or(planar.base_face_id)
+        .unwrap_or(0)
+        .min(n_faces - 1);
+
+    // 1. Build canonical BFS spanning forest starting at `fold_root` (exact neighbor order of `planar.hinges`)
+    let mut adj: Vec<Vec<(usize, Vec2, Vec2)>> = vec![Vec::new(); n_faces];
+    for h in &planar.hinges {
+        if h.face_a < n_faces && h.face_b < n_faces {
+            adj[h.face_a].push((h.face_b, h.p1, h.p2));
+            adj[h.face_b].push((h.face_a, h.p1, h.p2));
+        }
+    }
+
+    // Helper: merge all collinear FoldHinge sub-segments shared between `u` and `v`.
+    let merged_crease_2d = |u: usize, v: usize, seed_p1: Vec2, seed_p2: Vec2| -> (Vec2, Vec2) {
+        let mut best_p1 = seed_p1;
+        let mut best_p2 = seed_p2;
+        let mut best_len = seed_p1.dist(seed_p2);
+        for &(neighbor, p1, p2) in &adj[u] {
+            if neighbor == v && p1.dist(p2) > best_len {
+                best_len = p1.dist(p2);
+                best_p1 = p1;
+                best_p2 = p2;
+            }
+        }
+        let Some(dir) = (best_p2 - best_p1).normalized() else {
+            return (seed_p1, seed_p2);
+        };
+        let nrm = Vec2::new(-dir.y, dir.x);
+        let mut min_t = 0.0_f64;
+        let mut max_t = best_len;
+        for &(neighbor, p1, p2) in &adj[u] {
+            if neighbor != v {
+                continue;
+            }
+            if let Some(hd) = (p2 - p1).normalized() {
+                if dir.dot(hd).abs() >= 0.998
+                    && (p1 - best_p1).dot(nrm).abs() <= 0.6
+                    && (p2 - best_p1).dot(nrm).abs() <= 0.6
+                {
+                    let t1 = (p1 - best_p1).dot(dir);
+                    let t2 = (p2 - best_p1).dot(dir);
+                    min_t = min_t.min(t1).min(t2);
+                    max_t = max_t.max(t1).max(t2);
+                }
+            }
+        }
+        (best_p1 + dir * min_t, best_p1 + dir * max_t)
+    };
+
+    struct CanonEdge {
+        u: usize,
+        v: usize,
+        canonical_fid: usize,
+        mp1: Vec2,
+        mp2: Vec2,
+    }
+
+    let mut canon_edges: Vec<CanonEdge> = Vec::with_capacity(n_faces.saturating_sub(1));
+    let mut visited = vec![false; n_faces];
+    let mut seeds = Vec::with_capacity(n_faces);
+    seeds.push(fold_root);
+    for fid in 0..n_faces {
+        if fid != fold_root {
+            seeds.push(fid);
+        }
+    }
+    for start in seeds {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut q = VecDeque::new();
+        q.push_back(start);
+        while let Some(p) = q.pop_front() {
+            for &(c, hp1, hp2) in &adj[p] {
+                if visited[c] {
+                    continue;
+                }
+                visited[c] = true;
+                let (mp1, mp2) = merged_crease_2d(p, c, hp1, hp2);
+                canon_edges.push(CanonEdge {
+                    u: p,
+                    v: c,
+                    canonical_fid: c,
+                    mp1,
+                    mp2,
+                });
+                q.push_back(c);
+            }
+        }
+    }
+
+    // 2. Re-orient the spanning forest from `support_root` so every hinge knows its stationary parent
+    //    and moving child relative to the currently grounded `Apoyo` face!
+    let mut tree_adj: Vec<Vec<usize>> = vec![Vec::new(); n_faces];
+    for (ei, e) in canon_edges.iter().enumerate() {
+        tree_adj[e.u].push(ei);
+        tree_adj[e.v].push(ei);
+    }
+
+    let mut links = Vec::with_capacity(canon_edges.len());
+    let mut vis_re = vec![false; n_faces];
+    let mut re_seeds = Vec::with_capacity(n_faces);
+    re_seeds.push(support_root);
+    for fid in 0..n_faces {
+        if fid != support_root {
+            re_seeds.push(fid);
+        }
+    }
+    for start in re_seeds {
+        if vis_re[start] {
+            continue;
+        }
+        vis_re[start] = true;
+        let mut q = VecDeque::new();
+        q.push_back(start);
+        while let Some(parent_vis) = q.pop_front() {
+            for &ei in &tree_adj[parent_vis] {
+                let e = &canon_edges[ei];
+                let child_vis = if e.u == parent_vis { e.v } else { e.u };
+                if vis_re[child_vis] {
+                    continue;
+                }
+                vis_re[child_vis] = true;
+                let child_c = planar.faces[child_vis].centroid;
+                let u2 = e.mp2 - e.mp1;
+                let d2 = child_c - e.mp1;
+                let (p1_2d, p2_2d) = if u2.cross(d2) >= 0.0 {
+                    (e.mp1, e.mp2)
+                } else {
+                    (e.mp2, e.mp1)
+                };
+                links.push(PlanarHingeLink {
+                    parent_face_id: parent_vis,
+                    child_face_id: child_vis,
+                    canonical_face_id: e.canonical_fid,
+                    p1_2d,
+                    p2_2d,
+                    mid_2d: p1_2d.mid(p2_2d),
+                });
+                q.push_back(child_vis);
+            }
+        }
+    }
+    links
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FoldedMesh3D {
     pub tris: Vec<Tri3D>,
     pub outline_edges: Vec<(Vec3, Vec3, bool)>, // (a, b, is_fold_hinge)
+    pub hinges_3d: Vec<Hinge3D>,
     pub support_footprint: Vec<Vec3>,
     pub root_face_id: Option<usize>,
     pub center: Vec3,
@@ -1109,6 +1379,52 @@ pub fn build_folded_mesh_with_options(
         }
     }
 
+    // Build exact 3D kinematic hinge axes (`Hinge3D`) for interactive Blender-style axis rotation gizmos
+    let hinge_links = compute_hinge_links(planar, Some(support_root));
+    mesh.hinges_3d.reserve(hinge_links.len());
+    for link in hinge_links {
+        let Some(xf_parent) = transforms.get(link.parent_face_id).and_then(|x| *x) else {
+            continue;
+        };
+        let Some(xf_child) = transforms.get(link.child_face_id).and_then(|x| *x) else {
+            continue;
+        };
+        let u_2d = (link.p2_2d - link.p1_2d)
+            .normalized()
+            .unwrap_or(Vec2::new(1.0, 0.0));
+        let perp_2d = Vec2::new(-u_2d.y, u_2d.x);
+        let p1_3d = xf_parent.transform_point(Vec3::new(link.p1_2d.x, link.p1_2d.y, 0.0)) + z_lift;
+        let p2_3d = xf_parent.transform_point(Vec3::new(link.p2_2d.x, link.p2_2d.y, 0.0)) + z_lift;
+        let pivot_3d = (p1_3d + p2_3d) * 0.5;
+        let axis_3d = xf_parent
+            .transform_dir(Vec3::new(u_2d.x, u_2d.y, 0.0))
+            .normalized();
+        let ref_zero_dir_3d = xf_parent
+            .transform_dir(Vec3::new(perp_2d.x, perp_2d.y, 0.0))
+            .normalized();
+        let child_dir_3d = xf_child
+            .transform_dir(Vec3::new(perp_2d.x, perp_2d.y, 0.0))
+            .normalized();
+        let current_angle_deg = face_angles
+            .get(link.canonical_face_id)
+            .copied()
+            .unwrap_or(0.0)
+            .to_degrees();
+        mesh.hinges_3d.push(Hinge3D {
+            parent_face_id: link.parent_face_id,
+            child_face_id: link.child_face_id,
+            canonical_face_id: link.canonical_face_id,
+            mid_2d: link.mid_2d,
+            p1_3d,
+            p2_3d,
+            pivot_3d,
+            axis_3d,
+            ref_zero_dir_3d,
+            child_dir_3d,
+            current_angle_deg,
+        });
+    }
+
     if bmin.x.is_finite() {
         mesh.center = (bmin + bmax) * 0.5;
         mesh.radius = ((bmax - bmin).len() * 0.5).max(20.0);
@@ -1318,6 +1634,7 @@ pub fn export_animated_glb(
     // If the box has no custom fold steps and is still completely flat/cleared, default to a
     // standard 90° assembly fold so the client viewer & Blender always receive a real 3D folding box.
     let is_untouched_flat = opts.fold_tracks.is_empty()
+        && opts.keyframe_tracks.is_empty()
         && opts.fold_order.is_empty()
         && opts.base_angles_rad.is_empty()
         && opts.manual_faces.is_some_and(|m| m.is_empty());
@@ -1331,7 +1648,7 @@ pub fn export_animated_glb(
     };
     let max_progress = if is_untouched_flat {
         1.0
-    } else if !eff_opts.fold_tracks.is_empty() {
+    } else if !eff_opts.fold_tracks.is_empty() || !eff_opts.keyframe_tracks.is_empty() {
         2.0
     } else if final_fold_progress > 0.01 {
         final_fold_progress.clamp(0.05, 2.0)
@@ -2141,17 +2458,22 @@ pub fn export_animated_glb(
         })
     };
 
-    let n_fold_steps = 40usize;
-    let smoothstep = |u: f64| -> f64 {
+    let has_explicit_keyframes = !eff_opts.keyframe_tracks.is_empty();
+    let n_fold_steps = if has_explicit_keyframes { 60usize } else { 40usize };
+    let map_u = |u: f64| -> f64 {
         let t = u.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+        if has_explicit_keyframes {
+            t
+        } else {
+            t * t * (3.0 - 2.0 * t)
+        }
     };
     let mut times_01 = Vec::with_capacity(n_fold_steps + 1);
     let mut progs_01 = Vec::with_capacity(n_fold_steps + 1);
     for i in 0..=n_fold_steps {
         let u = (i as f64) / (n_fold_steps as f64);
         times_01.push((u * 4.0) as f32);
-        progs_01.push(smoothstep(u) * max_progress);
+        progs_01.push(map_u(u) * max_progress);
     }
 
     let mut times_02 = Vec::with_capacity(n_fold_steps * 2 + 2);
@@ -2159,7 +2481,7 @@ pub fn export_animated_glb(
     for i in 0..=n_fold_steps {
         let u = (i as f64) / (n_fold_steps as f64);
         times_02.push((u * 4.0) as f32);
-        progs_02.push(smoothstep(u) * max_progress);
+        progs_02.push(map_u(u) * max_progress);
     }
     // Hold 100% folded pose from 4.0s to 5.0s (frames 120..150 @ 30fps)
     times_02.push(5.0_f32);
@@ -2168,7 +2490,7 @@ pub fn export_animated_glb(
     for i in 1..=n_fold_steps {
         let u = (i as f64) / (n_fold_steps as f64);
         times_02.push((5.0 + u * 4.0) as f32);
-        progs_02.push((1.0 - smoothstep(u)) * max_progress);
+        progs_02.push((1.0 - map_u(u)) * max_progress);
     }
 
     let anim_01 = build_clip(
@@ -3059,5 +3381,255 @@ mod tests {
         let q = flap_node["rotation"].as_array().unwrap();
         let qw = q[3].as_f64().unwrap();
         assert!((qw - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-3, "Default node pose must be final 90° fold (qw≈0.707), got {qw}");
+    }
+
+    #[test]
+    fn test_hinge_3d_axis_pivot_on_crease_not_area_and_apoyo_rerooting() {
+        let mut doc = Document::new();
+        // 3-panel chain: Base (y: 0..80) --H01(y=80)-- Wall (y: 80..130) --H12(y=130)-- Lid (y: 130..170)
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 130.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 130.0), Vec2::new(100.0, 130.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 130.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        doc.add_segment(Vec2::new(0.0, 130.0), Vec2::new(0.0, 170.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 170.0), Vec2::new(100.0, 170.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 170.0), Vec2::new(100.0, 130.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, Some(Vec2::new(50.0, 40.0)));
+        let base_id = graph.face_at_point(Vec2::new(50.0, 40.0)).unwrap();
+        let wall_id = graph.face_at_point(Vec2::new(50.0, 105.0)).unwrap();
+        let lid_id = graph.face_at_point(Vec2::new(50.0, 150.0)).unwrap();
+
+        let kf_wall = [
+            FoldKeyframe { t: 0.0, angle_deg: 0.0 },
+            FoldKeyframe { t: 1.0, angle_deg: 90.0 },
+        ];
+        let kf_lid = [
+            FoldKeyframe { t: 0.0, angle_deg: 0.0 },
+            FoldKeyframe { t: 1.0, angle_deg: 45.0 },
+        ];
+        let kf_tracks = [
+            FoldKeyframeTrack { face_id: wall_id, keyframes: &kf_wall },
+            FoldKeyframeTrack { face_id: lid_id, keyframes: &kf_lid },
+        ];
+
+        let thick = 3.0;
+        let half_t = thick * 0.5;
+        let mesh = build_folded_mesh_with_options(
+            &graph,
+            2.0, // t_norm = 1.0 -> Wall=90°, Lid=45°
+            thick,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                root_face_id: Some(base_id),
+                keyframe_tracks: &kf_tracks,
+                ..Default::default()
+            },
+        );
+        assert_eq!(mesh.hinges_3d.len(), 2);
+
+        // 1. Wall hinge gizmo MUST sit on the y=80 crease axis (x=50, y=80, z=1.5), NOT on Wall's centroid (y=105)!
+        let h_wall = mesh.hinges_3d.iter().find(|h| h.child_face_id == wall_id).unwrap();
+        assert!((h_wall.pivot_3d.x - 50.0).abs() < 1e-4);
+        assert!((h_wall.pivot_3d.y - 80.0).abs() < 1e-4, "Gizmo pivot must be on crease y=80, got {}", h_wall.pivot_3d.y);
+        assert!((h_wall.pivot_3d.z - half_t).abs() < 1e-4);
+        assert!((h_wall.current_angle_deg - 90.0).abs() < 1e-4);
+
+        // 2. Lid hinge gizmo MUST move up in 3D with Wall (90°) to z = 50.0 + half_t along y = 80!
+        let h_lid = mesh.hinges_3d.iter().find(|h| h.child_face_id == lid_id).unwrap();
+        assert!((h_lid.pivot_3d.x - 50.0).abs() < 1e-4);
+        assert!((h_lid.pivot_3d.y - 80.0).abs() < 1e-3);
+        assert!((h_lid.pivot_3d.z - (50.0 + half_t)).abs() < 1e-3);
+        assert!((h_lid.current_angle_deg - 45.0).abs() < 1e-4);
+
+        // 3. Verify Rodrigues right-hand rotation of `ref_zero_dir_3d` around `axis_3d` matches `child_dir_3d`!
+        for h in &mesh.hinges_3d {
+            assert!(h.axis_3d.dot(h.ref_zero_dir_3d).abs() < 1e-6);
+            assert!(h.axis_3d.dot(h.child_dir_3d).abs() < 1e-6);
+            let rot = Transform3D::rotation_around_axis(
+                Vec3::ZERO,
+                h.axis_3d,
+                h.current_angle_deg.to_radians(),
+            );
+            let expected_child = rot.transform_dir(h.ref_zero_dir_3d);
+            assert!(
+                (expected_child - h.child_dir_3d).len() < 1e-5,
+                "Gizmo ring handle direction must match folded panel plane exactly"
+            );
+        }
+
+        // 4. Re-root Apoyo onto `lid_id`: clicking `wall_id` now targets Hinge H12 (parent=lid, child=wall, canonical=lid)!
+        let mesh_lid_apoyo = build_folded_mesh_with_options(
+            &graph,
+            2.0,
+            thick,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                root_face_id: Some(lid_id),
+                keyframe_tracks: &kf_tracks,
+                ..Default::default()
+            },
+        );
+        let h_from_lid = mesh_lid_apoyo
+            .hinges_3d
+            .iter()
+            .find(|h| h.child_face_id == wall_id)
+            .unwrap();
+        assert_eq!(h_from_lid.parent_face_id, lid_id);
+        assert_eq!(h_from_lid.canonical_face_id, lid_id);
+        assert!((h_from_lid.pivot_3d.z - half_t).abs() < 1e-4, "Grounded Lid's hinge must sit at Z=half_t");
+        assert!((h_from_lid.current_angle_deg - 45.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_overlapping_multi_keyframes_one_fold_starts_before_previous_finishes() {
+        let mut doc = Document::new();
+        // Base 100x80 with 4 flaps
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, -30.0), Vec2::new(100.0, -30.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, -30.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 110.0), Vec2::new(100.0, 110.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 110.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(-30.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 0.0), Vec2::new(-30.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(-30.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(130.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 0.0), Vec2::new(130.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(130.0, 80.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, None);
+        let flaps: Vec<usize> = graph
+            .faces
+            .iter()
+            .filter(|f| Some(f.id) != graph.base_face_id)
+            .map(|f| f.id)
+            .collect();
+
+        // Overlapping keyframes:
+        // - Flap 0: F0 (0°) -> F60 (90°)
+        // - Flap 1: F20 (0°) -> F80 (-120°) [STARTS at F20 while Flap 0 is only at 30°!]
+        // - Flap 2: 3-keyframe curve F10 (0°) -> F50 (110°) -> F90 (90°)
+        let kfs_0 = [
+            FoldKeyframe { t: 0.00, angle_deg: 0.0 },
+            FoldKeyframe { t: 0.60, angle_deg: 90.0 },
+        ];
+        let kfs_1 = [
+            FoldKeyframe { t: 0.20, angle_deg: 0.0 },
+            FoldKeyframe { t: 0.80, angle_deg: -120.0 },
+        ];
+        let kfs_2 = [
+            FoldKeyframe { t: 0.10, angle_deg: 0.0 },
+            FoldKeyframe { t: 0.50, angle_deg: 110.0 },
+            FoldKeyframe { t: 0.90, angle_deg: 90.0 },
+        ];
+        let tracks = [
+            FoldKeyframeTrack { face_id: flaps[0], keyframes: &kfs_0 },
+            FoldKeyframeTrack { face_id: flaps[1], keyframes: &kfs_1 },
+            FoldKeyframeTrack { face_id: flaps[2], keyframes: &kfs_2 },
+        ];
+        let allowed = [flaps[0], flaps[1], flaps[2]];
+
+        let eval_at_t = |t_norm: f64| -> Vec<(usize, f64)> {
+            compute_current_face_angles(
+                &graph,
+                t_norm * 2.0,
+                FoldOptions {
+                    root_face_id: graph.base_face_id,
+                    manual_faces: Some(&allowed),
+                    keyframe_tracks: &tracks,
+                    ..Default::default()
+                },
+            )
+        };
+        let get_deg = |v: &[(usize, f64)], id: usize| -> f64 {
+            v.iter().find(|&&(i, _)| i == id).map(|&(_, r)| r.to_degrees()).unwrap_or(0.0)
+        };
+
+        // At t = 0.20 (F20): Flap 0 is at 30°, Flap 1 is at 0° (about to start!), Flap 2 is at 27.5°
+        let a20 = eval_at_t(0.20);
+        assert!((get_deg(&a20, flaps[0]) - 30.0).abs() < 1e-4);
+        assert!((get_deg(&a20, flaps[1]) - 0.0).abs() < 1e-4);
+        assert!((get_deg(&a20, flaps[2]) - 27.5).abs() < 1e-4);
+
+        // At t = 0.50 (F50): ALL THREE folds are simultaneously active / mid-motion!
+        // Flap 0 = 75°, Flap 1 = -60°, Flap 2 = peak 110°!
+        let a50 = eval_at_t(0.50);
+        assert!((get_deg(&a50, flaps[0]) - 75.0).abs() < 1e-4);
+        assert!((get_deg(&a50, flaps[1]) + 60.0).abs() < 1e-4);
+        assert!((get_deg(&a50, flaps[2]) - 110.0).abs() < 1e-4);
+        assert!((get_deg(&a50, flaps[3]) - 0.0).abs() < 1e-4, "Unselected flap 3 must stay flat at 0°");
+
+        // At t = 0.95 (F95): Flap 0 = 90°, Flap 1 = -120°, Flap 2 settled back to 90°!
+        let a95 = eval_at_t(0.95);
+        assert!((get_deg(&a95, flaps[0]) - 90.0).abs() < 1e-4);
+        assert!((get_deg(&a95, flaps[1]) + 120.0).abs() < 1e-4);
+        assert!((get_deg(&a95, flaps[2]) - 90.0).abs() < 1e-4);
+
+        // Verify GLB export succeeds with overlapping multi-keyframe tracks
+        let glb = export_animated_glb(
+            &graph,
+            3.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                manual_faces: Some(&allowed),
+                keyframe_tracks: &tracks,
+                ..Default::default()
+            },
+            2.0,
+            None,
+        );
+        assert_eq!(&glb[0..4], b"glTF");
+        assert!(glb.len() > 1000);
+    }
+
+    #[test]
+    fn test_custom_apoyo_and_manual_base_pick_with_zero_keyframe_has_no_phantom_fold() {
+        let mut doc = Document::new();
+        // Base (y: 0..80) + Wall (y: 80..130)
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 130.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 130.0), Vec2::new(100.0, 130.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 130.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, Some(Vec2::new(50.0, 40.0)));
+        let base_id = graph.face_at_point(Vec2::new(50.0, 40.0)).unwrap();
+        let wall_id = graph.face_at_point(Vec2::new(50.0, 105.0)).unwrap();
+
+        // User set Apoyo = wall_id, then picked BASE in Doblado manual without rotating it (0° keyframe on hinge -> canonical wall_id)
+        let kf_zero = [FoldKeyframe { t: 0.0, angle_deg: 0.0 }];
+        let kf_tracks = [FoldKeyframeTrack { face_id: wall_id, keyframes: &kf_zero }];
+        let manual = [base_id, wall_id];
+
+        for prog in [0.0_f64, 0.70, 1.0, 2.0] {
+            let angles = compute_current_face_angles(
+                &graph,
+                prog,
+                FoldOptions {
+                    root_face_id: Some(wall_id),
+                    fold_order: &[base_id],
+                    manual_faces: Some(&manual),
+                    keyframe_tracks: &kf_tracks,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                angles.is_empty(),
+                "With 0° keyframe on BASE while Apoyo=wall, NO phantom fold may occur at prog={prog}, got {angles:?}"
+            );
+        }
     }
 }

@@ -97,9 +97,34 @@ impl PlanarGraph {
         auto_pick_base: bool,
     ) {
         if self.revision == doc.revision && self.revision != 0 {
+            if auto_pick_base && self.base_face_id.is_none() && !self.faces.is_empty() {
+                self.base_face_id = preferred_base_pt.and_then(|pt| self.face_at_point(pt))
+                    .or_else(|| self.best_base());
+                self.refresh_labels();
+            }
             return;
         }
         *self = build_planar_graph_with_options(doc, preferred_base_pt, auto_pick_base);
+    }
+
+    fn best_base(&self) -> Option<usize> {
+        let mut degree = vec![0usize; self.faces.len()];
+        for hinge in &self.hinges {
+            degree[hinge.face_a] += 1;
+            degree[hinge.face_b] += 1;
+        }
+        let max_area = self.faces.iter().map(|f| f.area_mm2).fold(1.0_f64, f64::max);
+        let max_degree = degree.iter().copied().max().unwrap_or(1).max(1) as f64;
+        let mut best = None;
+        let mut best_score = -1.0;
+        for face in &self.faces {
+            let score = 0.55 * degree[face.id] as f64 / max_degree + 0.45 * face.area_mm2 / max_area;
+            if score > best_score {
+                best = Some(face.id);
+                best_score = score;
+            }
+        }
+        best
     }
 
     pub fn select_base_at(&mut self, pt: Vec2) -> Option<usize> {
@@ -111,8 +136,7 @@ impl PlanarGraph {
 
     pub fn face_at_point(&self, pt: Vec2) -> Option<usize> {
         // Check smaller faces first in case of nested cutouts
-        let mut candidates: Vec<(usize, f64)> = self
-            .faces
+        self.faces
             .iter()
             .filter(|f| {
                 pt.x >= f.bbox_min.x
@@ -121,10 +145,8 @@ impl PlanarGraph {
                     && pt.y <= f.bbox_max.y
                     && point_in_polygon(pt, &f.polygon)
             })
-            .map(|f| (f.id, f.area_mm2))
-            .collect();
-        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        candidates.first().map(|(id, _)| *id)
+            .min_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+            .map(|f| f.id)
     }
 
     pub fn refresh_labels(&mut self) {
@@ -370,10 +392,54 @@ struct RawSeg {
     p1: Vec2,
     p2: Vec2,
     kind: StrokeKind,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
+}
+
+// Query expanded envelopes only. The exact intersection and T-junction tests below
+// still use the tolerances specific to drawing or cut/crease classification.
+fn split_parameters(
+    count: usize,
+    tolerance: f64,
+    segment: impl Fn(usize) -> Option<(Vec2, Vec2)>,
+) -> Vec<Vec<f64>> {
+    use rstar::{primitives::{GeomWithData, Rectangle}, RTree, RTreeObject};
+
+    let entries = (0..count).filter_map(|i| {
+        let (a, b) = segment(i)?;
+        let rect = Rectangle::from_corners(
+            [a.x.min(b.x) - tolerance, a.y.min(b.y) - tolerance],
+            [a.x.max(b.x) + tolerance, a.y.max(b.y) + tolerance],
+        );
+        Some(GeomWithData::new(rect, (i, a, b)))
+    }).collect();
+    let tree = RTree::bulk_load(entries);
+    let mut splits = vec![vec![0.0, 1.0]; count];
+    for entry in tree.iter() {
+        let (i, a, b) = entry.data;
+        for other in tree.locate_in_envelope_intersecting(&entry.envelope()) {
+            let (j, c, d) = other.data;
+            if j <= i {
+                continue;
+            }
+            if let Some((t, u)) = seg_seg_intersection_t(a, b, c, d) {
+                splits[i].push(t);
+                splits[j].push(u);
+            } else {
+                for p in [c, d] {
+                    splits[i].extend(seg_param_if_on_segment(a, b, p, tolerance));
+                }
+                for p in [a, b] {
+                    splits[j].extend(seg_param_if_on_segment(c, d, p, tolerance));
+                }
+            }
+        }
+    }
+    for ts in &mut splits {
+        // Geometric merging is done in mm when welding the vertices. A fixed
+        // parameter tolerance of 1e-4 merged folds 1 mm apart on a 10 m rule.
+        ts.sort_unstable_by(f64::total_cmp);
+        ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    }
+    splits
 }
 
 pub fn build_planar_graph(doc: &Document, preferred_base_pt: Option<Vec2>) -> PlanarGraph {
@@ -398,10 +464,6 @@ pub fn build_planar_graph_with_options(
             p1: s.p1,
             p2: s.p2,
             kind: s.kind,
-            min_x: s.p1.x.min(s.p2.x) - SPLIT_EPS,
-            max_x: s.p1.x.max(s.p2.x) + SPLIT_EPS,
-            min_y: s.p1.y.min(s.p2.y) - SPLIT_EPS,
-            max_y: s.p1.y.max(s.p2.y) + SPLIT_EPS,
         })
         .collect();
 
@@ -422,34 +484,7 @@ pub fn build_planar_graph_with_options(
 
     // 1. Collect split parameters for every segment (proper intersections + T-junctions)
     let n = raw.len();
-    let mut splits: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; n];
-    for i in 0..n {
-        let a = &raw[i];
-        for j in (i + 1)..n {
-            let b = &raw[j];
-            if a.max_x < b.min_x || a.min_x > b.max_x || a.max_y < b.min_y || a.min_y > b.max_y {
-                continue;
-            }
-            if let Some((t, u)) = seg_seg_intersection_t(a.p1, a.p2, b.p1, b.p2) {
-                splits[i].push(t);
-                splits[j].push(u);
-            } else {
-                // Check T-junctions / collinear overlaps
-                if let Some(t) = seg_param_if_on_segment(a.p1, a.p2, b.p1, SPLIT_EPS) {
-                    splits[i].push(t);
-                }
-                if let Some(t) = seg_param_if_on_segment(a.p1, a.p2, b.p2, SPLIT_EPS) {
-                    splits[i].push(t);
-                }
-                if let Some(u) = seg_param_if_on_segment(b.p1, b.p2, a.p1, SPLIT_EPS) {
-                    splits[j].push(u);
-                }
-                if let Some(u) = seg_param_if_on_segment(b.p1, b.p2, a.p2, SPLIT_EPS) {
-                    splits[j].push(u);
-                }
-            }
-        }
-    }
+    let splits = split_parameters(n, SPLIT_EPS, |i| Some((raw[i].p1, raw[i].p2)));
 
     // 2. Weld vertices within WELD_EPS and deduplicate edges
     let mut verts: Vec<Vec2> = Vec::new();
@@ -461,7 +496,7 @@ pub fn build_planar_graph_with_options(
         let cy = (pt.y / cell_size).floor() as i64;
         for dx in -1..=1 {
             for dy in -1..=1 {
-                if let Some(bucket) = grid_cells.get(&(cx + dx, cy + dy)) {
+                if let Some(bucket) = grid_cells.get(&(cx.saturating_add(dx), cy.saturating_add(dy))) {
                     for &vid in bucket {
                         if verts[vid].dist(pt) <= WELD_EPS {
                             return vid;
@@ -479,16 +514,8 @@ pub fn build_planar_graph_with_options(
     let mut edge_map: HashMap<(usize, usize), StrokeKind> = HashMap::new();
     for i in 0..n {
         let s = &raw[i];
-        let ts = &mut splits[i];
-        ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-        let mut dedup_t: Vec<f64> = Vec::with_capacity(ts.len());
-        for &t in ts.iter() {
-            if dedup_t.last().map_or(true, |&prev| (t - prev).abs() > 1e-4) {
-                dedup_t.push(t);
-            }
-        }
         let dir = s.p2 - s.p1;
-        for w in dedup_t.windows(2) {
+        for w in splits[i].windows(2) {
             let p1 = s.p1 + dir * w[0];
             let p2 = s.p1 + dir * w[1];
             if p1.dist(p2) < MIN_SEG_LEN {
@@ -511,10 +538,12 @@ pub fn build_planar_graph_with_options(
         }
     }
 
-    let edges: Vec<(usize, usize, StrokeKind)> = edge_map
+    let mut edges: Vec<(usize, usize, StrokeKind)> = edge_map
         .into_iter()
         .map(|((u, v), kind)| (u, v, kind))
         .collect();
+    // Face and hinge IDs must be independent of randomized HashMap iteration.
+    edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
     if edges.is_empty() {
         return graph;
     }
@@ -628,7 +657,6 @@ pub fn build_planar_graph_with_options(
 
     // 5. Extract fold hinges (Fold edges shared by two distinct faces)
     let mut hinges: Vec<FoldHinge> = Vec::new();
-    let mut face_hinge_deg = vec![0usize; faces.len()];
     for (ei, &(u, v, kind)) in edges.iter().enumerate() {
         if kind != StrokeKind::Fold {
             continue;
@@ -647,8 +675,6 @@ pub fn build_planar_graph_with_options(
                     face_b: b,
                     length_mm: p1.dist(p2),
                 });
-                face_hinge_deg[a] += 1;
-                face_hinge_deg[b] += 1;
             }
         }
     }
@@ -659,21 +685,7 @@ pub fn build_planar_graph_with_options(
     if !graph.faces.is_empty() {
         let mut base_id = preferred_base_pt.and_then(|pt| graph.face_at_point(pt));
         if auto_pick_base && base_id.is_none() {
-            let max_area = graph
-                .faces
-                .iter()
-                .map(|f| f.area_mm2)
-                .fold(1.0_f64, f64::max);
-            let max_deg = face_hinge_deg.iter().copied().max().unwrap_or(1).max(1) as f64;
-            let mut best_score = -1.0;
-            for f in &graph.faces {
-                let score = 0.55 * (face_hinge_deg[f.id] as f64 / max_deg)
-                    + 0.45 * (f.area_mm2 / max_area);
-                if score > best_score {
-                    best_score = score;
-                    base_id = Some(f.id);
-                }
-            }
+            base_id = graph.best_base();
         }
         graph.base_face_id = base_id;
         graph.refresh_labels();
@@ -953,39 +965,9 @@ pub fn classify_cuts_and_folds_with_base(
     }
 
     let raw_len = raw.len();
-    let mut splits: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; raw_len];
-    for i in 0..raw_len {
-        if !raw[i].6 {
-            continue;
-        }
-        let (a1, a2, amin_x, amax_x, amin_y, amax_y, _) = raw[i];
-        for j in (i + 1)..raw_len {
-            if !raw[j].6 {
-                continue;
-            }
-            let (b1, b2, bmin_x, bmax_x, bmin_y, bmax_y, _) = raw[j];
-            if amax_x < bmin_x || amin_x > bmax_x || amax_y < bmin_y || amin_y > bmax_y {
-                continue;
-            }
-            if let Some((t, u)) = seg_seg_intersection_t(a1, a2, b1, b2) {
-                splits[i].push(t);
-                splits[j].push(u);
-            } else {
-                if let Some(t) = seg_param_if_on_segment(a1, a2, b1, C_SPLIT_EPS) {
-                    splits[i].push(t);
-                }
-                if let Some(t) = seg_param_if_on_segment(a1, a2, b2, C_SPLIT_EPS) {
-                    splits[i].push(t);
-                }
-                if let Some(u) = seg_param_if_on_segment(b1, b2, a1, C_SPLIT_EPS) {
-                    splits[j].push(u);
-                }
-                if let Some(u) = seg_param_if_on_segment(b1, b2, a2, C_SPLIT_EPS) {
-                    splits[j].push(u);
-                }
-            }
-        }
-    }
+    let splits = split_parameters(raw_len, C_SPLIT_EPS, |i| {
+        raw[i].6.then_some((raw[i].0, raw[i].1))
+    });
 
     // 2. Weld vertices and build undirected edge list + per-segment sub-edge mapping
     let mut verts: Vec<Vec2> = Vec::new();
@@ -997,7 +979,7 @@ pub fn classify_cuts_and_folds_with_base(
         let cy = (pt.y / cell_size).floor() as i64;
         for dx in -1..=1 {
             for dy in -1..=1 {
-                if let Some(bucket) = grid_cells.get(&(cx + dx, cy + dy)) {
+                if let Some(bucket) = grid_cells.get(&(cx.saturating_add(dx), cy.saturating_add(dy))) {
                     for &vid in bucket {
                         if verts[vid].dist(pt) <= C_WELD_EPS {
                             return vid;
@@ -1023,16 +1005,8 @@ pub fn classify_cuts_and_folds_with_base(
         }
         let (p1, p2) = (raw[i].0, raw[i].1);
         let is_virt_seg = i >= n;
-        let ts = &mut splits[i];
-        ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-        let mut dedup_t: Vec<f64> = Vec::with_capacity(ts.len());
-        for &t in ts.iter() {
-            if dedup_t.last().map_or(true, |&prev| (t - prev).abs() > 1e-4) {
-                dedup_t.push(t);
-            }
-        }
         let dir = p2 - p1;
-        for w in dedup_t.windows(2) {
+        for w in splits[i].windows(2) {
             let sp1 = p1 + dir * w[0];
             let sp2 = p1 + dir * w[1];
             if sp1.dist(sp2) < C_MIN_SEG_LEN {
@@ -2436,6 +2410,57 @@ mod tests {
     use crate::templates;
 
     #[test]
+    #[ignore = "Medición manual de rendimiento en modo release"]
+    fn benchmark_sparse_dielines() {
+        use std::time::Instant;
+        let mut doc = Document::new();
+        for i in 0..3000 {
+            let p = Vec2::new((i % 60) as f64 * 32.0, (i / 60) as f64 * 24.0);
+            geometry::add_rectangle(&mut doc, p, p + Vec2::new(30.0, 20.0), StrokeKind::Cut, None).unwrap();
+        }
+        for s in &mut doc.segments {
+            s.group_id = None;
+        }
+        for _ in 0..5 {
+            let start = Instant::now();
+            let graph = build_planar_graph(&doc, None);
+            let planar = start.elapsed();
+            assert_eq!(graph.faces.len(), 3000);
+            let start = Instant::now();
+            let circles = geometry::detect_circles(&doc);
+            let circles_time = start.elapsed();
+            assert!(circles.is_empty());
+            println!("{} segmentos, caras {planar:?}, círculos {circles_time:?}", doc.segments.len());
+        }
+    }
+
+    #[test]
+    fn long_edges_preserve_nearby_hinges() {
+        let mut doc = Document::new();
+        geometry::add_rectangle(&mut doc, Vec2::ZERO, Vec2::new(10000.0, 100.0), StrokeKind::Cut, None).unwrap();
+        for x in [5000.0, 5000.6] {
+            doc.add_segment(Vec2::new(x, 0.0), Vec2::new(x, 100.0), StrokeKind::Fold, None, None);
+        }
+        let graph = build_planar_graph(&doc, None);
+        assert_eq!(graph.faces.len(), 3);
+        assert_eq!(graph.hinges.len(), 2);
+    }
+
+    #[test]
+    fn repeated_planar_build_preserves_ids() {
+        let doc = templates::generate_b1_box(&templates::B1Params::default());
+        let signature = || {
+            let graph = build_planar_graph(&doc, None);
+            graph.hinges.into_iter().map(|h| (h.id, h.p1, h.p2, h.face_a, h.face_b)).collect::<Vec<_>>()
+        };
+        let first = signature();
+        assert!(!first.is_empty());
+        for _ in 0..4 {
+            assert_eq!(signature(), first);
+        }
+    }
+
+    #[test]
     fn test_classify_cuts_and_folds_b1() {
         let mut doc = templates::generate_b1_box(&templates::B1Params::default());
         let expected_cuts = doc.segments.iter().filter(|s| s.kind == StrokeKind::Cut).count();
@@ -2491,7 +2516,7 @@ mod tests {
     fn test_planar_t_junction_split() {
         let mut doc = Document::new();
         // Outer 100x50 rectangle + vertical fold line splitting it in half
-        geometry::add_rectangle(&mut doc, Vec2::new(0.0, 0.0), Vec2::new(100.0, 50.0), StrokeKind::Cut, None);
+        geometry::add_rectangle(&mut doc, Vec2::new(0.0, 0.0), Vec2::new(100.0, 50.0), StrokeKind::Cut, None).unwrap();
         doc.add_segment(Vec2::new(50.0, 0.0), Vec2::new(50.0, 50.0), StrokeKind::Fold, None, None);
 
         let graph = build_planar_graph(&doc, None);

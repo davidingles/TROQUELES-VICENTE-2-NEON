@@ -70,7 +70,10 @@ impl SmartGuidesResult {
 pub struct SpatialIndex {
     revision: u64,
     tree: RTree<IndexedSegment>,
-    circle_centers: Vec<(Vec2, f64)>,
+    pub cut_mm: f64,
+    pub fold_mm: f64,
+    pub circles: Vec<crate::geometry::DetectedCircle>,
+    pub circle_seg_ids: HashSet<u64>,
     smart_anchors: Vec<Vec2>,
 }
 
@@ -79,7 +82,10 @@ impl Default for SpatialIndex {
         Self {
             revision: 0,
             tree: RTree::new(),
-            circle_centers: Vec::new(),
+            cut_mm: 0.0,
+            fold_mm: 0.0,
+            circles: Vec::new(),
+            circle_seg_ids: HashSet::new(),
             smart_anchors: Vec::new(),
         }
     }
@@ -102,21 +108,20 @@ impl SpatialIndex {
             })
             .collect();
         self.tree = RTree::bulk_load(entries);
+        self.cut_mm = doc.total_cut_length_mm();
+        self.fold_mm = doc.total_fold_length_mm();
 
         // Rebuild cached virtual circle centers & Illustrator-style smart guide anchors
-        let circles = detect_circles(doc);
-        self.circle_centers.clear();
-        let mut circle_seg_ids: HashSet<u64> = HashSet::new();
-        for c in &circles {
-            self.circle_centers.push((c.center, c.radius));
-            for &sid in &c.seg_ids {
-                circle_seg_ids.insert(sid);
-            }
+        self.circles = detect_circles(doc);
+        self.circle_seg_ids.clear();
+        for c in &self.circles {
+            self.circle_seg_ids.extend(&c.seg_ids);
         }
 
         let mut raw_anchors: Vec<Vec2> = Vec::new();
         // 1. Circle centers + 4 cardinal quadrant points (top, bottom, left, right)
-        for &(center, r) in &self.circle_centers {
+        for circle in &self.circles {
+            let (center, r) = (circle.center, circle.radius);
             raw_anchors.push(center);
             raw_anchors.push(Vec2::new(center.x - r, center.y));
             raw_anchors.push(Vec2::new(center.x + r, center.y));
@@ -126,7 +131,7 @@ impl SpatialIndex {
         // 2. Non-circle segment endpoints + group bounding-box centers
         let mut group_bounds: HashMap<u64, (f64, f64, f64, f64)> = HashMap::new();
         for s in &doc.segments {
-            if circle_seg_ids.contains(&s.id) {
+            if self.circle_seg_ids.contains(&s.id) {
                 continue;
             }
             raw_anchors.push(s.p1);
@@ -364,7 +369,8 @@ impl SpatialIndex {
         // 2.5. Virtual circle centers (Illustrator Smart Guides: hover center of any circle)
         {
             let mut center_best = tol * 1.15;
-            for &(center, _radius) in &self.circle_centers {
+            for circle in &self.circles {
+                let center = circle.center;
                 let d = pt.dist(center);
                 if d < center_best {
                     center_best = d;
@@ -460,7 +466,8 @@ impl SpatialIndex {
 
         // 1. Check virtual circle center highlight
         let mut best_cd = tol * 1.25;
-        for &(center, r) in &self.circle_centers {
+        for circle in &self.circles {
+            let (center, r) = (circle.center, circle.radius);
             let d = pt.dist(center);
             if d < best_cd {
                 best_cd = d;

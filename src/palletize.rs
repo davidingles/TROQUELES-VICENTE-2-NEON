@@ -335,17 +335,26 @@ fn layout_signature(boxes: &[PlacedBox]) -> Vec<(i64, i64, i64, i64, bool)> {
 }
 
 fn boxes_valid(boxes: &[PlacedBox], pw: f64, pl: f64) -> bool {
-    for (i, a) in boxes.iter().enumerate() {
-        if a.x < -1e-2 || a.y < -1e-2 || a.x + a.w > pw + 1e-2 || a.y + a.h > pl + 1e-2 {
+    use rstar::{primitives::Rectangle, RTree};
+    // Test only nearby footprints, especially for dense grids of small boxes.
+    // Shrink the search envelope by the same tolerance used for touching sides.
+    const TOL: f64 = 0.01;
+    let mut placed = RTree::new();
+    for a in boxes {
+        if ![a.x, a.y, a.w, a.h].iter().all(|v| v.is_finite())
+            || a.w <= 2.0 * TOL || a.h <= 2.0 * TOL
+            || a.x < -TOL || a.y < -TOL || a.x + a.w > pw + TOL || a.y + a.h > pl + TOL
+        {
             return false;
         }
-        for b in boxes.iter().skip(i + 1) {
-            let ox = a.x + a.w > b.x + 1e-2 && b.x + b.w > a.x + 1e-2;
-            let oy = a.y + a.h > b.y + 1e-2 && b.y + b.h > a.y + 1e-2;
-            if ox && oy {
-                return false;
-            }
+        let interior = rstar::AABB::from_corners(
+            [a.x + TOL, a.y + TOL],
+            [a.x + a.w - TOL, a.y + a.h - TOL],
+        );
+        if placed.locate_in_envelope_intersecting(&interior).next().is_some() {
+            return false;
         }
+        placed.insert(Rectangle::from_corners([a.x, a.y], [a.x + a.w, a.y + a.h]));
     }
     true
 }
@@ -1170,6 +1179,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dense_grid_checks_last_box_without_missing_collisions() {
+        let mut boxes = Vec::new();
+        fill_grid(&mut boxes, 0.0, 0.0, 1200.0, 800.0, 10.0, 10.0, false);
+        assert_eq!(boxes.len(), 9600);
+        assert!(boxes_valid(&boxes, 1200.0, 800.0));
+        boxes.last_mut().unwrap().x -= 0.2;
+        assert!(!boxes_valid(&boxes, 1200.0, 800.0));
     }
 
     #[test]

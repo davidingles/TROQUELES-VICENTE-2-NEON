@@ -11,6 +11,7 @@ mod palletize;
 mod parametric;
 mod parts;
 mod planar;
+mod project;
 mod publish;
 mod renderer_2d;
 mod spatial;
@@ -24,12 +25,14 @@ fn main() -> eframe::Result<()> {
     // - PresentMode::AutoNoVsync (Immediate / Mailbox) eliminates the 33-50ms FIFO VSync queue on 60Hz monitors.
     // - desired_maximum_frame_latency = 1 eliminates triple-buffering input lag.
     // - multisampling = 0 avoids 4x MSAA overhead on 4K displays (egui already does per-vertex feathering AA).
-    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
-    wgpu_setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+    let wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew {
+        power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Troqueles Vicente 2.0 — Motor CAD Rust/wgpu Nativo")
+            .with_title("Troqueles Vicente 2.0 — ASTRA · CAD 2D y 3D")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 620.0]),
         renderer: eframe::Renderer::Wgpu,

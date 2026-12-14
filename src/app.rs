@@ -18,6 +18,7 @@ use crate::palletize::{self, PalletKind, PalletSolution, PinnedPallet};
 use crate::parametric::{self, BoxTopology, ParametricSource};
 use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
 use crate::planar::PlanarGraph;
+use crate::project::{self, Project, Workspace};
 use crate::publish::{self, PublishResult};
 use crate::renderer_2d::{self, draw_dashed_line, ArtworkOverlay, DimsMode, RULER_SIZE};
 use crate::spatial::{SmartGuidesResult, SnapKind, SnapResult, SpatialIndex};
@@ -26,6 +27,9 @@ use crate::templates::{
     TuckBoxParams,
 };
 use crate::viewport_3d::{self, Camera3D};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -96,11 +100,12 @@ pub enum PaintTool {
     Eraser,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PhotoLayerSnapshot {
     pub orig_w: usize,
     pub orig_h: usize,
-    pub raw_rgba: Vec<u8>,
+    #[serde(with = "crate::project::compressed_pixels")]
+    pub raw_rgba: std::sync::Arc<[u8]>,
     pub center: Vec2,
     pub width_mm: f64,
     pub height_mm: f64,
@@ -123,9 +128,11 @@ pub struct PaintTransformDrag {
     pub orig_item: Option<renderer_2d::PaintItem>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ArtworkSnapshot {
+    #[serde(with = "crate::project::compressed_pixels")]
     pub pixels: Vec<u8>,
+    #[serde(with = "crate::project::compressed_pixels")]
     pub base_pixels: Vec<u8>,
     pub board_fill: Option<[u8; 4]>,
     pub photo: Option<PhotoLayerSnapshot>,
@@ -144,15 +151,58 @@ pub struct ArtworkSnapshot {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FoldStateSnapshot {
+    pub support_face_pt: Option<Vec2>,
+    pub fold_order_pts: Vec<Vec2>,
+    pub negative_fold_pts: Vec<Vec2>,
+    pub manual_fold_enabled: bool,
+    pub manual_fold_pts: Vec<Vec2>,
+    pub base_fold_angles_pts: Vec<(Vec2, f64)>,
+    pub fold_tracks: Vec<FoldTrack>,
+    pub fold_max_caps_pts: Vec<(Vec2, f64)>,
+    #[serde(skip)]
+    pub selected_fold_track: Option<usize>,
+    #[serde(skip)]
+    pub history_frames: Option<u32>,
+    #[serde(skip)]
+    pub selected_keyframes: Vec<(usize, usize)>,
+    pub animation_cleared: bool,
+    pub fold_progress: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FoldTrack {
     pub pt: Vec2,
-    pub start_t: f64,
-    pub end_t: f64,
-    pub start_deg: f64,
-    pub end_deg: f64,
-    pub max_locked: bool,
-    pub negative: bool,
+    pub hinge_pt: Option<Vec2>,
+    pub keyframes: Vec<fold_3d::FoldKeyframe>,
+    pub awaiting_initial_angle: bool,
+}
+
+impl FoldTrack {
+    pub fn eval_deg(&self, t_norm: f64) -> f64 {
+        fold_3d::eval_keyframes_deg(&self.keyframes, t_norm)
+    }
+
+    pub fn upsert_keyframe(&mut self, t: f64, angle_deg: f64, frame_eps: f64) {
+        let tc = t.clamp(0.0, 1.0);
+        let ac = angle_deg.clamp(-180.0, 180.0);
+        if let Some(existing) = self
+            .keyframes
+            .iter_mut()
+            .find(|k| (k.t - tc).abs() <= frame_eps)
+        {
+            existing.t = tc;
+            existing.angle_deg = ac;
+        } else {
+            self.keyframes.push(fold_3d::FoldKeyframe {
+                t: tc,
+                angle_deg: ac,
+            });
+            self.keyframes
+                .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -784,6 +834,7 @@ pub struct CadApp {
     pub area_name_size: f32,
     pub pending_fit: bool,
     pub last_project_path: Option<PathBuf>,
+    clean_project: Option<u64>,
 
     // Fase 3: Real-time 3D Kinematic Folding & GLB/OBJ Export
     pub view_mode: ViewMode,
@@ -794,6 +845,7 @@ pub struct CadApp {
     pub fold_anim_dir: f64,
     pub fold_auto_finish: bool,
     pub fold_step_5deg: bool,
+    pub fold_total_frames: u32,
     pub board_thickness_mm: f64,
     pub board_material: BoardMaterial,
     pub wireframe_3d: bool,
@@ -808,6 +860,9 @@ pub struct CadApp {
     pub fold_tracks: Vec<FoldTrack>,
     pub fold_max_caps_pts: Vec<(Vec2, f64)>,
     pub selected_fold_track: Option<usize>,
+    pub selected_keyframes: Vec<(usize, usize)>,
+    pub fold_undo_stack: Vec<FoldStateSnapshot>,
+    pub fold_redo_stack: Vec<FoldStateSnapshot>,
     pub animation_cleared: bool,
     cached_mesh_3d: FoldedMesh3D,
     mesh_3d_key: u64,
@@ -1027,6 +1082,7 @@ impl Default for CadApp {
             area_name_size: 12.0,
             pending_fit: false,
             last_project_path: None,
+            clean_project: None,
             view_mode: ViewMode::Mode2D,
             cam_3d: Camera3D::default(),
             mouse_over_3d: false,
@@ -1035,6 +1091,7 @@ impl Default for CadApp {
             fold_anim_dir: 1.0,
             fold_auto_finish: false,
             fold_step_5deg: false,
+            fold_total_frames: 100,
             board_thickness_mm: BoardCode::C1.thickness_mm(),
             board_material: BoardMaterial::KraftKraft,
             wireframe_3d: false,
@@ -1049,7 +1106,10 @@ impl Default for CadApp {
             fold_tracks: Vec::new(),
             fold_max_caps_pts: Vec::new(),
             selected_fold_track: None,
-            animation_cleared: true,
+            selected_keyframes: Vec::new(),
+            fold_undo_stack: Vec::new(),
+            fold_redo_stack: Vec::new(),
+            animation_cleared: false,
             cached_mesh_3d: FoldedMesh3D::default(),
             mesh_3d_key: u64::MAX,
             show_b1_modal: false,
@@ -1210,6 +1270,11 @@ impl CadApp {
         if let Some(rs) = &cc.wgpu_render_state {
             let info = rs.adapter.get_info();
             app.gpu_info = format!("{} ({:?})", info.name, info.backend);
+        }
+        if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
+            if path.is_file() {
+                app.open_recent_file(&cc.egui_ctx, path);
+            }
         }
         app
     }
@@ -2995,7 +3060,26 @@ impl CadApp {
         deg
     }
 
+    // Both halves of a fast chord can arrive during the same frame. Use the
+    // key-down modifiers, even when Ctrl has already been released at redraw.
+    fn project_shortcut(events: &[egui::Event]) -> Option<Key> {
+        events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key: key @ (Key::S | Key::O), pressed: true, repeat: false, modifiers, ..
+            } if (modifiers.command || modifiers.ctrl) && !modifiers.shift && !modifiers.alt => Some(*key),
+            _ => None,
+        })
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.memory(|m| m.any_popup_open()) {
+            return;
+        }
+        match ctx.input(|i| Self::project_shortcut(&i.events)) {
+            Some(Key::S) => return self.action_save_project(),
+            Some(Key::O) => return self.action_open_any(ctx),
+            _ => {}
+        }
         let (ctrl, shift, alt) = ctx.input(|i| {
             (
                 i.modifiers.ctrl || i.modifiers.command,
@@ -3013,7 +3097,7 @@ impl CadApp {
             }
         }
 
-        if ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open()) {
+        if ctx.wants_keyboard_input() {
             return;
         }
 
@@ -3026,94 +3110,15 @@ impl CadApp {
             return;
         }
 
-        // Undo / Redo (if actively picking 3D fold order/negative/manual, Ctrl+Z undoes last area pick!)
-        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Z)) {
-            if shift {
-                if self.doc.redo() {
-                    self.selected.clear();
-                    self.draft = None;
-                    self.last_paste = None;
-                    self.spatial.ensure_fresh(&self.doc);
-                    self.planar.revision = 0;
-                    self.planar.ensure_updated_with_auto_base(
-                        &self.doc,
-                        self.preferred_base_pt,
-                        self.preferred_base_pt.is_none(),
-                    );
-                    if self.view_mode != ViewMode::Mode2D {
-                        self.ensure_mesh_3d();
-                    }
-                    self.status = "Rehacer aplicado.".into();
-                }
-            } else if (self.tool == Tool::Texture || self.editing_artwork || self.texture_marker_active)
-                && !self.artwork_undo.is_empty()
-            {
-                self.undo_artwork(ctx);
-            } else if self.fold_pick_mode == FoldPickMode::FoldOrder && !self.fold_order_pts.is_empty() {
-                self.fold_order_pts.pop();
-                self.fold_tracks.pop();
-                self.recompute_fold_track_timings();
-                self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
-                if self.view_mode != ViewMode::Mode2D {
-                    self.ensure_mesh_3d();
-                }
-                self.status = format!(
-                    "Orden de doblado: último paso deshecho ({} área(s) en orden).",
-                    self.fold_order_pts.len()
-                );
-            } else if self.fold_pick_mode == FoldPickMode::NegativeFold && !self.negative_fold_pts.is_empty() {
-                self.negative_fold_pts.pop();
-                if self.view_mode != ViewMode::Mode2D {
-                    self.ensure_mesh_3d();
-                }
-                self.status = format!(
-                    "Doblado negativo: último paso deshecho ({} área(s)).",
-                    self.negative_fold_pts.len()
-                );
-            } else if self.fold_pick_mode == FoldPickMode::ManualFold && !self.manual_fold_pts.is_empty() {
-                self.manual_fold_pts.pop();
-                if self.view_mode != ViewMode::Mode2D {
-                    self.ensure_mesh_3d();
-                }
-                self.status = format!(
-                    "Doblado manual: último paso deshecho ({} área(s)).",
-                    self.manual_fold_pts.len()
-                );
-            } else if self.doc.undo() {
-                self.selected.clear();
-                self.draft = None;
-                self.last_paste = None;
-                self.spatial.ensure_fresh(&self.doc);
-                self.planar.revision = 0;
-                self.planar.ensure_updated_with_auto_base(
-                    &self.doc,
-                    self.preferred_base_pt,
-                    self.preferred_base_pt.is_none(),
-                );
-                if self.view_mode != ViewMode::Mode2D {
-                    self.ensure_mesh_3d();
-                }
-                self.status = "Deshacer aplicado.".into();
-            }
-            return;
-        }
-        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Y)) {
-            if self.doc.redo() {
-                self.selected.clear();
-                self.draft = None;
-                self.last_paste = None;
-                self.spatial.ensure_fresh(&self.doc);
-                self.planar.revision = 0;
-                self.planar.ensure_updated_with_auto_base(
-                    &self.doc,
-                    self.preferred_base_pt,
-                    self.preferred_base_pt.is_none(),
-                );
-                if self.view_mode != ViewMode::Mode2D {
-                    self.ensure_mesh_3d();
-                }
-                self.status = "Rehacer aplicado.".into();
-            }
+        // Read modifiers at key-down even when Ctrl and Z are released in one frame.
+        let history = ctx.input(|i| i.events.iter().find_map(|e| match e {
+            egui::Event::Key { key: key @ (Key::Z | Key::Y), pressed: true, modifiers, .. }
+                if (modifiers.command || modifiers.ctrl) && !modifiers.alt =>
+                    Some(*key == Key::Y || modifiers.shift),
+            _ => None,
+        }));
+        if let Some(redo) = history {
+            self.apply_history(ctx, redo);
             return;
         }
 
@@ -3358,6 +3363,15 @@ impl CadApp {
                 }
                 return;
             }
+        }
+
+        // Delete / Backspace: delete selected 3D keyframes first when in 3D/keyframe selection!
+        if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+            && !self.selected_keyframes.is_empty()
+            && self.typed_buf.is_empty()
+        {
+            self.delete_selected_keyframes();
+            return;
         }
 
         // Delete / Backspace
@@ -3810,15 +3824,23 @@ impl CadApp {
             }
             return;
         }
-        // Z: Zoom rápido apuntando al cursor (si el ratón está sobre el canvas 3D, solo afecta al 3D y NO al 2D)
+        // Z: Zoom rápido apuntando al puntero del ratón (en 3D apunta a la zona exacta bajo el cursor!)
         if ctx.input(|i| i.key_pressed(Key::Z)) {
             if self.view_mode != ViewMode::Mode2D && (self.mouse_over_3d || self.view_mode == ViewMode::Mode3D) {
-                let factor = if shift { 1.38 } else { 1.0 / 1.38 };
-                self.cam_3d.distance = (self.cam_3d.distance * factor).clamp(35.0, 9000.0);
-                self.status = if shift {
-                    "Zoom 3D alejado (Shift+Z).".into()
+                let zoom_out = ctx.input(|i| i.events.iter().any(|e| matches!(e,
+                    egui::Event::Key { key: Key::Z, pressed: true, modifiers, .. } if modifiers.shift
+                )));
+                let factor = if zoom_out { 1.55 } else { 1.0 / 1.55 };
+                let pointer_3d = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .or_else(|| self.cam_3d.last_viewport_rect.map(|r| r.center()))
+                    .unwrap_or(Pos2::ZERO);
+                self.cam_3d
+                    .zoom_at_screen_pos(pointer_3d, &self.cached_mesh_3d, factor);
+                self.status = if zoom_out {
+                    "Zoom 3D alejado desde el puntero (Shift+Z).".into()
                 } else {
-                    "Zoom 3D acercado (Z).".into()
+                    "Zoom 3D acercado a la zona del puntero (Z).".into()
                 };
             } else if let Some(rect) = self.last_canvas_rect {
                 let target = self.last_screen_mouse.unwrap_or_else(|| rect.center());
@@ -3914,7 +3936,15 @@ impl CadApp {
             self.status = "Pluma (P) activa: clic = esquina · clic + arrastrar = manejadores Bézier.".into();
             return;
         }
+        if ctx.input(|i| i.key_pressed(Key::K)) && !self.fold_tracks.is_empty() {
+            self.stamp_keyframe_on_selected(None);
+            return;
+        }
         if ctx.input(|i| i.key_pressed(Key::I)) {
+            if self.mouse_over_3d && !self.fold_tracks.is_empty() {
+                self.stamp_keyframe_on_selected(None);
+                return;
+            }
             self.set_tool(Tool::Intersect);
             self.status = "Intersección (I) activa: haz clic cerca de dos trazos abiertos.".into();
             return;
@@ -6669,7 +6699,7 @@ impl CadApp {
                 } else {
                     (EguiVec2::new(0.0, 1.0), format!("Guía X = {:.1} mm", world_cur.x))
                 };
-                draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.3, Color32::from_rgb(0x93, 0xc5, 0xfd)), 7.0, 5.0);
+                draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.3_f32, Color32::from_rgb(0x93, 0xc5, 0xfd)), 7.0, 5.0);
                 p.text(s0 + EguiVec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, label, FontId::proportional(11.5), Color32::from_rgb(0x93, 0xc5, 0xfd));
                 return;
             }
@@ -6892,7 +6922,7 @@ impl CadApp {
                 } else {
                     (EguiVec2::new(1.0, 0.0), format!("Eje espejo Y = {:.1} mm", world_cur.y))
                 };
-                draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.8, yellow), 8.0, 5.0);
+                draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.8_f32, yellow), 8.0, 5.0);
                 p.text(s0 + EguiVec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, label, FontId::proportional(12.0), yellow);
                 return;
             }
@@ -7090,13 +7120,13 @@ impl CadApp {
                 } else {
                     active_col
                 };
-                draw_dashed_line(&p, a, b, Stroke::new(1.9, line_col), 6.0, 4.0);
+                draw_dashed_line(&p, a, b, Stroke::new(1.9_f32, line_col), 6.0, 4.0);
                 if let Some((t_pt, c_center)) = tangent_hit {
                     let ts = self.cam.world_to_screen(canvas_rect, t_pt);
                     let cs = self.cam.world_to_screen(canvas_rect, c_center);
                     let fuchs = Color32::from_rgb(0xe8, 0x79, 0xf9);
-                    draw_dashed_line(&p, cs, ts, Stroke::new(1.1, Color32::from_rgba_unmultiplied(0xe8, 0x79, 0xf9, 130)), 4.0, 3.0);
-                    p.circle_stroke(ts, 6.5, Stroke::new(2.0, fuchs));
+                    draw_dashed_line(&p, cs, ts, Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0xe8, 0x79, 0xf9, 130)), 4.0, 3.0);
+                    p.circle_stroke(ts, 6.5, Stroke::new(2.0_f32, fuchs));
                     p.circle_filled(ts, 2.8, Color32::WHITE);
                 }
                 let len = a_w.dist(end);
@@ -7127,7 +7157,7 @@ impl CadApp {
                 let a = self.cam.world_to_screen(canvas_rect, *start);
                 let b = self.cam.world_to_screen(canvas_rect, end);
                 let r = Rect::from_two_pos(a, b);
-                p.rect_stroke(r, 0.0, Stroke::new(1.6, active_col), egui::StrokeKind::Middle);
+                p.rect_stroke(r, 0.0, Stroke::new(1.6_f32, active_col), egui::StrokeKind::Middle);
                 let label_col = if self.light_canvas { Color32::from_rgb(0x0f, 0x17, 0x2a) } else { Color32::WHITE };
                 p.text(b + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("{:.1} × {:.1} mm", (end.x - start.x).abs(), (end.y - start.y).abs()), FontId::proportional(12.0), label_col);
             }
@@ -7553,8 +7583,8 @@ impl CadApp {
                                 let v = self.cam.world_to_screen(canvas_rect, prev.vertex);
                                 let ms = self.cam.world_to_screen(canvas_rect, prev.moved_s);
                                 let mt = self.cam.world_to_screen(canvas_rect, prev.moved_t);
-                                draw_dashed_line(&p, ms, v, Stroke::new(2.0, cyan), 6.0, 4.0);
-                                draw_dashed_line(&p, mt, v, Stroke::new(2.0, cyan), 6.0, 4.0);
+                                draw_dashed_line(&p, ms, v, Stroke::new(2.0_f32, cyan), 6.0, 4.0);
+                                draw_dashed_line(&p, mt, v, Stroke::new(2.0_f32, cyan), 6.0, 4.0);
                                 p.circle_filled(v, 4.5, yellow);
                             }
                         }
@@ -7596,7 +7626,7 @@ impl CadApp {
                     if let Some((p1, p2, dist)) = geometry::parallel_segment_preview(&self.doc.segments[idx], world_cur, dist_opt) {
                         let a = self.cam.world_to_screen(canvas_rect, p1);
                         let b = self.cam.world_to_screen(canvas_rect, p2);
-                        draw_dashed_line(&p, a, b, Stroke::new(2.0, cyan), 6.0, 4.0);
+                        draw_dashed_line(&p, a, b, Stroke::new(2.0_f32, cyan), 6.0, 4.0);
                         p.text(self.cam.world_to_screen(canvas_rect, world_cur) + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("Paralelo {dist:.1} mm"), FontId::proportional(12.0), cyan);
                     }
                 }
@@ -7609,7 +7639,7 @@ impl CadApp {
                         let (p0, v) = tmp.line_def();
                         let s0 = self.cam.world_to_screen(canvas_rect, p0);
                         let dir = EguiVec2::new(v.x as f32, -(v.y as f32));
-                        draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.8, cyan), 7.0, 5.0);
+                        draw_dashed_line(&p, s0 - dir * diag, s0 + dir * diag, Stroke::new(1.8_f32, cyan), 7.0, 5.0);
                         let (gp0, gv) = g.line_def();
                         let dist = dist_opt.unwrap_or_else(|| self.last_world_mouse.sub(gp0).cross(gv).abs());
                         p.text(
@@ -7625,7 +7655,7 @@ impl CadApp {
             Draft::ArrayCenter { center, ids } => {
                 let cs = self.cam.world_to_screen(canvas_rect, *center);
                 let qs = self.cam.world_to_screen(canvas_rect, world_cur);
-                draw_dashed_line(&p, cs, qs, Stroke::new(1.4, yellow), 5.0, 4.0);
+                draw_dashed_line(&p, cs, qs, Stroke::new(1.4_f32, yellow), 5.0, 4.0);
                 let deg = self.compute_array_angle(*center, ids, world_cur, ctrl, shift);
                 let id_set: HashSet<u64> = ids.iter().copied().collect();
                 let snap_badge = if ctrl { " (5°)" } else if shift { " (1°)" } else { "" };
@@ -7638,7 +7668,7 @@ impl CadApp {
                         }
                         let r1 = self.cam.world_to_screen(canvas_rect, s.p1.rotate_around(*center, rad));
                         let r2 = self.cam.world_to_screen(canvas_rect, s.p2.rotate_around(*center, rad));
-                        draw_dashed_line(&p, r1, r2, Stroke::new(1.8, green), 5.0, 3.0);
+                        draw_dashed_line(&p, r1, r2, Stroke::new(1.8_f32, green), 5.0, 3.0);
                     }
                     for g in &self.doc.guides {
                         if !id_set.contains(&g.id) {
@@ -7668,7 +7698,7 @@ impl CadApp {
                             }
                             let r1 = self.cam.world_to_screen(canvas_rect, s.p1.rotate_around(*center, rad));
                             let r2 = self.cam.world_to_screen(canvas_rect, s.p2.rotate_around(*center, rad));
-                            draw_dashed_line(&p, r1, r2, Stroke::new(1.5, cyan), 5.0, 3.0);
+                            draw_dashed_line(&p, r1, r2, Stroke::new(1.5_f32, cyan), 5.0, 3.0);
                         }
                         for g in &self.doc.guides {
                             if !id_set.contains(&g.id) {
@@ -7834,14 +7864,14 @@ impl CadApp {
                     } else {
                         Color32::from_rgb(0xf5, 0x9e, 0x0b)
                     };
-                    draw_dashed_line(&p, f, n, Stroke::new(2.2, amber), 6.0, 4.0);
+                    draw_dashed_line(&p, f, n, Stroke::new(2.2_f32, amber), 6.0, 4.0);
                     p.circle_filled(f, 4.0, Color32::WHITE);
                     p.circle_filled(n, 4.5, amber);
                     if let Some((t_pt, c_center)) = tangent_hit {
                         let ts = self.cam.world_to_screen(canvas_rect, t_pt);
                         let cs = self.cam.world_to_screen(canvas_rect, c_center);
-                        draw_dashed_line(&p, cs, ts, Stroke::new(1.1, Color32::from_rgba_unmultiplied(0xe8, 0x79, 0xf9, 140)), 4.0, 3.0);
-                        p.circle_stroke(ts, 6.5, Stroke::new(2.0, amber));
+                        draw_dashed_line(&p, cs, ts, Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0xe8, 0x79, 0xf9, 140)), 4.0, 3.0);
+                        p.circle_stroke(ts, 6.5, Stroke::new(2.0_f32, amber));
                     }
                     let tag = if tangent_hit.is_some() { " · TANGENTE" } else { "" };
                     p.text(n + EguiVec2::new(10.0, -8.0), Align2::LEFT_BOTTOM, format!("Extremo (G×2): L {:.1} mm{tag}", fixed_pt.dist(target)), FontId::proportional(12.0), amber);
@@ -7897,7 +7927,7 @@ impl CadApp {
                     ),
                 };
                 p.rect_filled(r, 0.0, fill);
-                p.rect_stroke(r, 0.0, Stroke::new(1.5, stroke), egui::StrokeKind::Middle);
+                p.rect_stroke(r, 0.0, Stroke::new(1.5_f32, stroke), egui::StrokeKind::Middle);
             }
             Draft::StretchReady {
                 box_min,
@@ -8005,11 +8035,11 @@ impl CadApp {
                 if let Some((res, label)) = preview {
                     let cs = self.cam.world_to_screen(canvas_rect, res.center);
                     let r_px = (res.radius * self.cam.zoom) as f32;
-                    p.circle_stroke(cs, r_px, Stroke::new(1.8, fuchs));
+                    p.circle_stroke(cs, r_px, Stroke::new(1.8_f32, fuchs));
                     p.circle_filled(cs, 3.0, fuchs);
                     for tp in &res.touch_points {
                         let ts = self.cam.world_to_screen(canvas_rect, *tp);
-                        p.circle_stroke(ts, 5.0, Stroke::new(1.6, yellow));
+                        p.circle_stroke(ts, 5.0, Stroke::new(1.6_f32, yellow));
                         p.circle_filled(ts, 2.2, Color32::WHITE);
                     }
                     p.text(
@@ -8419,6 +8449,15 @@ impl CadApp {
                 include(n.anchor);
             }
         }
+        for text in &self.doc.texts {
+            include(text.pos);
+            include(text.pos + Vec2::new(text.size_mm as f64 * text.content.chars().count() as f64 * 0.6, text.size_mm as f64));
+        }
+        for fill in &self.doc.fills {
+            for &point in &fill.polygon {
+                include(point);
+            }
+        }
         for d in &self.doc.dimensions {
             include(d.p1);
             include(d.p2);
@@ -8676,6 +8715,9 @@ impl CadApp {
         }
         for tr in &mut self.fold_tracks {
             tr.pt = xform(tr.pt);
+            if let Some(hp) = &mut tr.hinge_pt {
+                *hp = xform(*hp);
+            }
         }
         for (p, _) in &mut self.fold_max_caps_pts {
             *p = xform(*p);
@@ -8705,57 +8747,82 @@ impl CadApp {
         self.transform_dieline(1, false, false);
     }
 
-    fn action_import_cad(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Importar troquel SVG o DXF (1:1 mm)")
-            .add_filter("Troqueles CAD (SVG / DXF)", &["svg", "dxf"])
-            .add_filter("SVG", &["svg"])
-            .add_filter("DXF", &["dxf"])
-            .pick_file()
-        else {
-            return;
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) => {
-                self.status = format!("Error leyendo archivo: {e}");
-                return;
-            }
-        };
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let res = if ext == "dxf" {
-            io_cad::import_dxf(&text)
-        } else {
-            io_cad::import_svg(&text)
-        };
-        match res {
-            Ok(new_doc) => {
-                let count = new_doc.segments.len();
-                self.doc = new_doc;
-                self.selected.clear();
-                self.draft = None;
-                self.preferred_base_pt = None;
-                self.picking_base = false;
-                self.reset_3d_fold_state();
-                self.pending_fit = true;
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("archivo");
-                self.status = format!("Importado '{name}': {count} trazos (escala 1:1 mm).");
-            }
-            Err(e) => {
-                self.status = e;
-            }
-        }
+    // Revisions are local to each document. Two freshly opened projects can
+    // both have revision 1 while sharing no geometry or editor state.
+    fn replace_document(&mut self, doc: Document) {
+        self.doc = doc;
+        self.reset_document_state();
     }
 
-    fn record_recent_saved(&mut self, path: &PathBuf) {
+    fn reset_document_state(&mut self) {
+        self.spatial = SpatialIndex::default();
+        self.planar = PlanarGraph::default();
+        self.mesh_3d_key = u64::MAX;
+        self.cached_mesh_3d = FoldedMesh3D::default();
+        self.cam_3d.auto_fitted = false;
+        self.cam_3d.gizmo_drag = None;
+        self.cam_3d.timeline_drag = None;
+        self.param_source = None;
+        self.param_synced_rev = u64::MAX;
+        self.param_synced_base = None;
+        self.parts.reset_all();
+        self.library.active_model_num = None;
+        self.dieboard_group_id = None;
+        self.reset_pallet_state();
+        self.last_project_path = None;
+        self.clean_project = None;
+        self.last_paste = None;
+        self.last_parallel_repeat = None;
+        self.last_anchor = None;
+        self.last_f_seg = None;
+        self.live_corner_drag = None;
+        self.selected_live_corners.clear();
+        self.active_spline_drag = None;
+        self.text_editing = None;
+        self.measured_areas.clear();
+        self.transform_drag = None;
+        self.selected.clear();
+        self.draft = None;
+        self.typed_buf.clear();
+        self.last_smart_guides = SmartGuidesResult::default();
+        self.preferred_base_pt = None;
+        self.picking_base = false;
+        self.reset_3d_fold_state();
+        self.artwork = None;
+        self.artwork_undo.clear();
+        self.editing_artwork = false;
+        self.artwork_drag = None;
+        self.paint_selection = None;
+        self.paint_shape_start = None;
+        self.paint_transform_drag = None;
+        self.paint_active_stroke_idx = None;
+        self.texture_marker_last_pt = None;
+        self.pending_fit = true;
+    }
+
+    fn restore_project(&mut self, ctx: &egui::Context, project: Project<Document>) {
+        self.replace_document(project.document);
+        if let Some(state) = project.workspace {
+            self.preferred_base_pt = state.base;
+            self.board_material = state.material;
+            self.board_thickness_mm = state.thickness_mm;
+            self.fold_total_frames = state.frames;
+            self.dims_mode = state.dims_mode;
+            self.show_area_names = state.show_area_names;
+            self.planar.ensure_updated_with_auto_base(&self.doc, state.base, false);
+            if let Some(art) = state.artwork {
+                self.restore_artwork(ctx, art);
+            }
+            self.restore_fold_snapshot(state.folds);
+        }
+        self.clean_project = Some(self.project_signature());
+    }
+
+    fn record_recent_saved(&mut self, path: &std::path::Path) {
         self.recent_files = templates::record_recent_file(path);
     }
 
-    fn open_recent_file(&mut self, path: PathBuf) {
+    fn open_recent_file(&mut self, ctx: &egui::Context, path: PathBuf) {
         if !path.exists() {
             self.status = format!("El archivo reciente ya no existe: {}", path.display());
             return;
@@ -8770,38 +8837,23 @@ impl CadApp {
             .and_then(|n| n.to_str())
             .unwrap_or("archivo")
             .to_string();
-        let loaded = if ext == "json" {
-            io_cad::load_project_json(&path)
-        } else {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    if ext == "dxf" {
-                        io_cad::import_dxf(&text)
-                    } else {
-                        io_cad::import_svg(&text)
-                    }
-                }
-                Err(e) => Err(format!("Error leyendo archivo: {e}")),
-            }
+        let loaded = match ext.as_str() {
+            "json" => project::load(&path, ctx.input(|i| i.max_texture_side)),
+            "svg" | "dxf" => std::fs::read_to_string(&path)
+                .map_err(|e| format!("Error leyendo archivo: {e}"))
+                .and_then(|text| if ext == "dxf" { io_cad::import_dxf(&text) } else { io_cad::import_svg(&text) })
+                .map(|document| Project { document, workspace: None }),
+            _ => Err("Abre un proyecto JSON o un diseño SVG o DXF.".into()),
         };
         match loaded {
-            Ok(doc) => {
-                let count = doc.segments.len();
-                self.doc = doc;
-                self.dieboard_group_id = None;
-                self.reset_pallet_state();
-                self.selected.clear();
-                self.draft = None;
-                self.preferred_base_pt = None;
-                self.picking_base = false;
-                self.reset_3d_fold_state();
-                self.pending_fit = true;
+            Ok(project) => {
+                if !self.confirm_replace() { return; }
+                self.restore_project(ctx, project);
+                self.record_recent_saved(&path);
                 self.last_project_path = Some(path);
-                self.status = format!("Archivo reciente abierto: '{name}' ({count} trazos).");
+                self.status = format!("Diseño abierto: '{name}' ({} trazos).", self.doc.segments.len());
             }
-            Err(e) => {
-                self.status = e;
-            }
+            Err(e) => self.status = e,
         }
     }
 
@@ -8810,17 +8862,15 @@ impl CadApp {
             self.status = "Limpieza técnica: no hay suficientes trazos para analizar solapamientos.".into();
             return;
         }
-        self.doc.push_undo();
         let removed = geometry::clean_overlapping_segments(&mut self.doc);
         if removed == 0 {
-            let _ = self.doc.undo();
             self.status = "Limpieza técnica: el troquel está limpio, no hay líneas superpuestas.".into();
         } else {
             self.selected.clear();
             self.spatial.ensure_fresh(&self.doc);
             self.planar.revision = 0;
             self.status = format!(
-                "Limpieza técnica: {removed} línea(s) superpuesta(s) eliminada(s) dejando solo un trazo."
+                "Limpieza técnica: {removed} solapamiento(s) corregido(s)."
             );
         }
     }
@@ -8848,8 +8898,22 @@ impl CadApp {
         );
     }
 
-    fn action_open_any(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn project_dialog(&self) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.last_project_path.as_deref().and_then(|p| p.parent()).filter(|p| p.is_dir()) {
+            return dialog.set_directory(dir);
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let docs = std::path::PathBuf::from(home).join("Documents");
+            if docs.is_dir() {
+                return dialog.set_directory(docs);
+            }
+        }
+        dialog
+    }
+
+    fn action_open_any(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.project_dialog()
             .set_title("Abrir diseño (SVG / DXF / JSON)")
             .add_filter("Todos los diseños (SVG, DXF, JSON)", &["svg", "dxf", "json"])
             .add_filter("SVG", &["svg"])
@@ -8859,7 +8923,7 @@ impl CadApp {
         else {
             return;
         };
-        self.open_recent_file(path);
+        self.open_recent_file(ctx, path);
     }
 
     fn action_export_pdf_file(&mut self) {
@@ -8902,7 +8966,6 @@ impl CadApp {
                     .and_then(|n| n.to_str())
                     .unwrap_or(default_name)
                     .to_string();
-                self.record_recent_saved(&path);
                 let mode_txt = match self.pdf_page_mode {
                     io_cad::PdfPageMode::Scale1to1 => "escala 1:1 mm",
                     io_cad::PdfPageMode::FitA4 => "tamaño folio A4",
@@ -9050,13 +9113,91 @@ public class MapiHelper {{\n\
         }
     }
 
+    fn project(&self) -> Project<&Document> {
+        Project {
+            document: &self.doc,
+            workspace: Some(Workspace {
+                base: self.preferred_base_pt,
+                folds: self.fold_snapshot(),
+                frames: self.fold_total_frames,
+                material: self.board_material,
+                thickness_mm: self.board_thickness_mm,
+                dims_mode: self.dims_mode,
+                show_area_names: self.show_area_names,
+                artwork: self.artwork_snapshot(),
+            }),
+        }
+    }
+
+    // Only evaluated on load, save or before replacing work, never per frame.
+    fn project_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        self.doc.revision.hash(&mut hash);
+        self.board_material.hash(&mut hash);
+        self.board_thickness_mm.to_bits().hash(&mut hash);
+        self.fold_total_frames.hash(&mut hash);
+        let mut folds = self.fold_snapshot();
+        // Scrubbing the timeline is a preview, not a change to the animation.
+        folds.fold_progress = 0.0;
+        serde_json::to_vec(&(self.preferred_base_pt, folds)).ok().hash(&mut hash);
+        if let Some(a) = &self.artwork {
+            a.pixels.hash(&mut hash);
+            let photo = a.photo.as_ref().map(|p| (
+                &p.name, p.center, p.width_mm, p.height_mm, p.rotation_deg, p.flip_x, p.flip_y,
+            ));
+            serde_json::to_vec(&(
+                a.center, a.width_mm, a.height_mm, a.rotation_deg, a.flip_x, a.flip_y,
+                a.multiply, a.opacity, a.visible, a.board_fill, &a.items, photo,
+            )).ok().hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        if let Some(saved) = self.clean_project {
+            return self.project_signature() != saved;
+        }
+        !self.doc.segments.is_empty() || !self.doc.guides.is_empty()
+            || !self.doc.bezier_paths.is_empty() || !self.doc.dimensions.is_empty()
+            || !self.doc.texts.is_empty() || !self.doc.fills.is_empty() || self.artwork.is_some()
+    }
+
+    fn confirm_replace(&mut self) -> bool {
+        self.commit_text_edit();
+        if !self.has_unsaved_changes() {
+            return true;
+        }
+        match rfd::MessageDialog::new()
+            .set_title("Cambios sin guardar")
+            .set_description("¿Quieres guardar el proyecto antes de continuar? Si eliges No, perderás los cambios.")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show()
+        {
+            rfd::MessageDialogResult::Yes => self.save_project_dialog(),
+            rfd::MessageDialogResult::No => true,
+            _ => false,
+        }
+    }
+
     fn action_save_project(&mut self) {
-        let dialog = rfd::FileDialog::new()
+        self.commit_text_edit();
+        self.save_project_dialog();
+    }
+
+    fn save_project_dialog(&mut self) -> bool {
+        let suggested = self.last_project_path.as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|stem| format!("{}.tv2.json", stem.trim_end_matches(".tv2")))
+            .unwrap_or_else(|| "proyecto.tv2.json".to_string());
+        let dialog = self.project_dialog()
             .set_title("Guardar proyecto Troqueles Vicente 2.0")
-            .set_file_name("proyecto.tv2.json")
+            .set_file_name(suggested)
             .add_filter("Proyecto Troqueles Vicente 2.0", &["json"]);
-        let Some(path) = dialog.save_file() else { return };
-        match io_cad::save_project_json(&self.doc, &path) {
+        let Some(path) = dialog.save_file() else { return false };
+        match project::save(&path, &self.project()) {
             Ok(_) => {
                 let name = path
                     .file_name()
@@ -9065,39 +9206,14 @@ public class MapiHelper {{\n\
                     .to_string();
                 self.record_recent_saved(&path);
                 self.last_project_path = Some(path);
+                self.clean_project = Some(self.project_signature());
                 self.status = format!("Proyecto guardado: '{name}'.");
+                true
             }
-            Err(e) => self.status = e,
-        }
-    }
-
-    fn action_open_project(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Abrir proyecto Troqueles Vicente 2.0")
-            .add_filter("Proyecto Troqueles Vicente 2.0", &["json"])
-            .pick_file()
-        else {
-            return;
-        };
-        match io_cad::load_project_json(&path) {
-            Ok(doc) => {
-                let count = doc.segments.len();
-                self.doc = doc;
-                self.selected.clear();
-                self.draft = None;
-                self.preferred_base_pt = None;
-                self.picking_base = false;
-                self.reset_3d_fold_state();
-                self.pending_fit = true;
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("proyecto")
-                    .to_string();
-                self.last_project_path = Some(path);
-                self.status = format!("Proyecto abierto '{name}' ({count} trazos).");
+            Err(e) => {
+                self.status = e;
+                false
             }
-            Err(e) => self.status = e,
         }
     }
 
@@ -9113,14 +9229,222 @@ public class MapiHelper {{\n\
         self.fold_tracks.clear();
         self.fold_max_caps_pts.clear();
         self.selected_fold_track = None;
+        self.selected_keyframes.clear();
+        self.fold_undo_stack.clear();
+        self.fold_redo_stack.clear();
         self.fold_progress = 0.0;
         self.fold_animating = false;
         self.fold_auto_finish = false;
-        self.animation_cleared = true;
+        // A newly opened dieline uses all creases. Only an explicit manual
+        // reset or axis selection should restrict the list of moving faces.
+        self.animation_cleared = false;
     }
 
-    fn push_artwork_undo(&mut self) {
-        let snap = self.artwork.as_ref().map(|a| ArtworkSnapshot {
+    fn fold_snapshot(&self) -> FoldStateSnapshot {
+        FoldStateSnapshot {
+            support_face_pt: self.support_face_pt,
+            fold_order_pts: self.fold_order_pts.clone(),
+            negative_fold_pts: self.negative_fold_pts.clone(),
+            manual_fold_enabled: self.manual_fold_enabled,
+            manual_fold_pts: self.manual_fold_pts.clone(),
+            base_fold_angles_pts: self.base_fold_angles_pts.clone(),
+            fold_tracks: self.fold_tracks.clone(),
+            fold_max_caps_pts: self.fold_max_caps_pts.clone(),
+            selected_fold_track: self.selected_fold_track,
+            selected_keyframes: self.selected_keyframes.clone(),
+            history_frames: Some(self.fold_total_frames),
+            animation_cleared: self.animation_cleared,
+            fold_progress: self.fold_progress,
+        }
+    }
+
+    fn restore_fold_snapshot(&mut self, snap: FoldStateSnapshot) {
+        self.support_face_pt = snap.support_face_pt;
+        self.fold_order_pts = snap.fold_order_pts;
+        self.negative_fold_pts = snap.negative_fold_pts;
+        self.manual_fold_enabled = snap.manual_fold_enabled;
+        self.manual_fold_pts = snap.manual_fold_pts;
+        self.base_fold_angles_pts = snap.base_fold_angles_pts;
+        self.fold_tracks = snap.fold_tracks;
+        self.fold_max_caps_pts = snap.fold_max_caps_pts;
+        self.selected_fold_track = snap.selected_fold_track;
+        self.selected_keyframes = snap.selected_keyframes;
+        if let Some(frames) = snap.history_frames { self.fold_total_frames = frames; }
+        self.animation_cleared = snap.animation_cleared;
+        self.fold_progress = snap.fold_progress;
+        self.fold_animating = false;
+        self.fold_auto_finish = false;
+        self.cam_3d.gizmo_drag = None;
+        self.cam_3d.timeline_drag = None;
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
+        }
+    }
+
+    fn push_fold_undo(&mut self) {
+        self.fold_undo_stack.push(self.fold_snapshot());
+        if self.fold_undo_stack.len() > 100 {
+            self.fold_undo_stack.remove(0);
+        }
+        self.fold_redo_stack.clear();
+    }
+
+    fn is_3d_undo_context(&self) -> bool {
+        self.view_mode == ViewMode::Mode3D
+            || self.tool == Tool::View3D
+            || self.fold_pick_mode != FoldPickMode::None
+            || self.picking_support
+            || self.mouse_over_3d
+    }
+
+    // Toolbar and shortcuts must restore the same history and refresh the same caches.
+    fn apply_history(&mut self, ctx: &egui::Context, redo: bool) {
+        if !redo && (self.tool == Tool::Texture || self.editing_artwork || self.texture_marker_active)
+            && !self.artwork_undo.is_empty()
+        {
+            self.undo_artwork(ctx);
+            return;
+        }
+        let fold_available = if redo { !self.fold_redo_stack.is_empty() } else { !self.fold_undo_stack.is_empty() };
+        let cad_available = if redo { self.doc.can_redo() } else { self.doc.can_undo() };
+        if fold_available && (self.is_3d_undo_context() || !cad_available) {
+            if redo { self.redo_fold(); } else { self.undo_fold(); }
+            return;
+        }
+        if !cad_available {
+            if !redo && !self.artwork_undo.is_empty() { self.undo_artwork(ctx); }
+            return;
+        }
+        if redo { self.doc.redo(); } else { self.doc.undo(); }
+        self.selected.clear();
+        self.draft = None;
+        self.last_paste = None;
+        self.spatial.ensure_fresh(&self.doc);
+        self.planar.revision = 0;
+        self.planar.ensure_updated_with_auto_base(
+            &self.doc, self.preferred_base_pt, self.preferred_base_pt.is_none(),
+        );
+        if self.view_mode != ViewMode::Mode2D { self.ensure_mesh_3d(); }
+        self.status = if redo { "Rehacer aplicado." } else { "Deshacer aplicado." }.into();
+    }
+
+    fn undo_fold(&mut self) -> bool {
+        if let Some(prev) = self.fold_undo_stack.pop() {
+            self.fold_redo_stack.push(self.fold_snapshot());
+            self.restore_fold_snapshot(prev);
+            self.status = format!(
+                "Deshacer 3D aplicado ({} doblez(ces)).",
+                self.fold_tracks.len()
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo_fold(&mut self) -> bool {
+        if let Some(next) = self.fold_redo_stack.pop() {
+            self.fold_undo_stack.push(self.fold_snapshot());
+            self.restore_fold_snapshot(next);
+            self.status = format!(
+                "Rehacer 3D aplicado ({} doblez(ces)).",
+                self.fold_tracks.len()
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delete_keyframes_list(&mut self, mut targets: Vec<(usize, usize)>) -> bool {
+        targets.retain(|&(si, ki)| {
+            self.fold_tracks
+                .get(si)
+                .map_or(false, |tr| ki < tr.keyframes.len())
+        });
+        if targets.is_empty() {
+            return false;
+        }
+        targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        targets.dedup();
+        self.push_fold_undo();
+
+        let count = targets.len();
+        let mut emptied_tracks: Vec<usize> = Vec::new();
+        for (si, ki) in targets {
+            if let Some(tr) = self.fold_tracks.get_mut(si) {
+                if ki < tr.keyframes.len() {
+                    tr.keyframes.remove(ki);
+                    tr.awaiting_initial_angle = false;
+                }
+                if tr.keyframes.is_empty() && !emptied_tracks.contains(&si) {
+                    emptied_tracks.push(si);
+                }
+            }
+        }
+        emptied_tracks.sort_by(|a, b| b.cmp(a));
+        for si in emptied_tracks {
+            if si < self.fold_tracks.len() {
+                if let Some(sel) = self.selected_fold_track.as_mut() {
+                    if *sel > si { *sel -= 1; }
+                }
+                let removed = self.fold_tracks.remove(si);
+                if let Some(fid) = self.planar.face_at_point(removed.pt) {
+                    self.fold_order_pts
+                        .retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                    self.manual_fold_pts
+                        .retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                }
+            }
+        }
+        self.selected_keyframes.clear();
+        if let Some(sel) = self.selected_fold_track {
+            if sel >= self.fold_tracks.len() {
+                self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
+            }
+        }
+        if self.fold_tracks.is_empty() {
+            self.fold_progress = 0.0;
+        }
+        self.fold_animating = false;
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
+        }
+        self.status = if count == 1 {
+            "Fotograma clave borrado (Ctrl+Z o Undo para deshacer).".into()
+        } else {
+            format!("{count} fotogramas clave borrados (Ctrl+Z o Undo para deshacer).")
+        };
+        true
+    }
+
+    fn delete_selected_keyframes(&mut self) -> bool {
+        if !self.selected_keyframes.is_empty() {
+            let targets = self.selected_keyframes.clone();
+            return self.delete_keyframes_list(targets);
+        }
+        // Fallback: if none explicitly selected, delete the keyframe currently under the playhead on the active track
+        let sel = self
+            .selected_fold_track
+            .filter(|&i| i < self.fold_tracks.len())
+            .or_else(|| self.fold_tracks.len().checked_sub(1));
+        if let Some(idx) = sel {
+            let total_f = self.fold_total_frames.clamp(20, 600) as f64;
+            let frame_eps = 0.5 / total_f;
+            let cur_t = (self.fold_progress * 0.5).clamp(0.0, 1.0);
+            if let Some(ki) = self.fold_tracks[idx]
+                .keyframes
+                .iter()
+                .position(|k| (k.t - cur_t).abs() <= frame_eps)
+            {
+                return self.delete_keyframes_list(vec![(idx, ki)]);
+            }
+        }
+        false
+    }
+
+    fn artwork_snapshot(&self) -> Option<ArtworkSnapshot> {
+        self.artwork.as_ref().map(|a| ArtworkSnapshot {
             pixels: a.pixels.clone(),
             base_pixels: a.base_pixels.clone(),
             board_fill: a.board_fill,
@@ -9149,11 +9473,58 @@ public class MapiHelper {{\n\
             opacity: a.opacity,
             visible: a.visible,
             name: a.name.clone(),
-        });
-        self.artwork_undo.push(snap);
+        })
+    }
+
+    fn push_artwork_undo(&mut self) {
+        self.artwork_undo.push(self.artwork_snapshot());
         if self.artwork_undo.len() > 25 {
             self.artwork_undo.remove(0);
         }
+    }
+
+    fn restore_artwork(&mut self, ctx: &egui::Context, s: ArtworkSnapshot) {
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([s.tex_w, s.tex_h], &s.pixels);
+        let tex = ctx.load_texture(&s.name, color_img, egui::TextureOptions::LINEAR);
+        let photo = s.photo.map(|ph| {
+            let pimg = egui::ColorImage::from_rgba_unmultiplied([ph.orig_w, ph.orig_h], &ph.raw_rgba);
+            let ptex = ctx.load_texture(format!("photo_{}", ph.name), pimg, egui::TextureOptions::LINEAR);
+            renderer_2d::PhotoLayer {
+                texture: ptex,
+                orig_w: ph.orig_w,
+                orig_h: ph.orig_h,
+                raw_rgba: ph.raw_rgba,
+                center: ph.center,
+                width_mm: ph.width_mm,
+                height_mm: ph.height_mm,
+                rotation_deg: ph.rotation_deg,
+                flip_x: ph.flip_x,
+                flip_y: ph.flip_y,
+                name: ph.name,
+            }
+        });
+        self.artwork = Some(ArtworkOverlay {
+            texture: tex,
+            tex_w: s.tex_w,
+            tex_h: s.tex_h,
+            pixels: s.pixels,
+            base_pixels: s.base_pixels,
+            board_fill: s.board_fill,
+            photo,
+            items: s.items,
+            center: s.center,
+            width_mm: s.width_mm,
+            height_mm: s.height_mm,
+            rotation_deg: s.rotation_deg,
+            flip_x: s.flip_x,
+            flip_y: s.flip_y,
+            multiply: s.multiply,
+            opacity: s.opacity,
+            visible: s.visible,
+            name: s.name,
+        });
+        self.paint_selection = None;
+        self.paint_transform_drag = None;
     }
 
     fn undo_artwork(&mut self, ctx: &egui::Context) {
@@ -9169,47 +9540,7 @@ public class MapiHelper {{\n\
                     self.status = "Deshacer textura: textura eliminada.".into();
                 }
                 Some(s) => {
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied([s.tex_w, s.tex_h], &s.pixels);
-                    let tex = ctx.load_texture(&s.name, color_img, egui::TextureOptions::LINEAR);
-                    let photo = s.photo.map(|ph| {
-                        let pimg = egui::ColorImage::from_rgba_unmultiplied([ph.orig_w, ph.orig_h], &ph.raw_rgba);
-                        let ptex = ctx.load_texture(format!("photo_{}", ph.name), pimg, egui::TextureOptions::LINEAR);
-                        renderer_2d::PhotoLayer {
-                            texture: ptex,
-                            orig_w: ph.orig_w,
-                            orig_h: ph.orig_h,
-                            raw_rgba: ph.raw_rgba,
-                            center: ph.center,
-                            width_mm: ph.width_mm,
-                            height_mm: ph.height_mm,
-                            rotation_deg: ph.rotation_deg,
-                            flip_x: ph.flip_x,
-                            flip_y: ph.flip_y,
-                            name: ph.name,
-                        }
-                    });
-                    self.artwork = Some(ArtworkOverlay {
-                        texture: tex,
-                        tex_w: s.tex_w,
-                        tex_h: s.tex_h,
-                        pixels: s.pixels,
-                        base_pixels: s.base_pixels,
-                        board_fill: s.board_fill,
-                        photo,
-                        items: s.items,
-                        center: s.center,
-                        width_mm: s.width_mm,
-                        height_mm: s.height_mm,
-                        rotation_deg: s.rotation_deg,
-                        flip_x: s.flip_x,
-                        flip_y: s.flip_y,
-                        multiply: s.multiply,
-                        opacity: s.opacity,
-                        visible: s.visible,
-                        name: s.name,
-                    });
-                    self.paint_selection = None;
-                    self.paint_transform_drag = None;
+                    self.restore_artwork(ctx, s);
                     self.status = "Deshacer aplicado en textura.".into();
                 }
             }
@@ -9250,18 +9581,42 @@ public class MapiHelper {{\n\
         }
     }
 
-    fn resolve_fold_tracks(&self) -> Vec<fold_3d::FoldTrackSpec> {
-        let mut out = Vec::with_capacity(self.fold_tracks.len());
+    fn resolve_track_hinge_link(
+        &self,
+        tr: &FoldTrack,
+        links: &[fold_3d::PlanarHingeLink],
+    ) -> Option<fold_3d::PlanarHingeLink> {
+        if let Some(hp) = tr.hinge_pt {
+            let mut best: Option<(fold_3d::PlanarHingeLink, f64)> = None;
+            for &lnk in links {
+                let d = lnk.mid_2d.dist(hp);
+                if d <= 6.0 && best.map_or(true, |(_, bd)| d < bd) {
+                    best = Some((lnk, d));
+                }
+            }
+            if let Some((lnk, _)) = best {
+                return Some(lnk);
+            }
+        }
+        let fid = self.planar.face_at_point(tr.pt)?;
+        links
+            .iter()
+            .copied()
+            .find(|l| l.child_face_id == fid)
+            .or_else(|| links.iter().copied().find(|l| l.canonical_face_id == fid))
+    }
+
+    fn resolve_keyframe_tracks(&self) -> Vec<(usize, Vec<fold_3d::FoldKeyframe>)> {
+        let links = fold_3d::compute_hinge_links(&self.planar, self.effective_support_face_id());
+        let mut out: Vec<(usize, Vec<fold_3d::FoldKeyframe>)> = Vec::with_capacity(self.fold_tracks.len());
         for tr in &self.fold_tracks {
-            if let Some(fid) = self.planar.face_at_point(tr.pt) {
-                if !out.iter().any(|x: &fold_3d::FoldTrackSpec| x.face_id == fid) {
-                    out.push(fold_3d::FoldTrackSpec {
-                        face_id: fid,
-                        start_t: tr.start_t,
-                        end_t: tr.end_t,
-                        start_deg: tr.start_deg,
-                        end_deg: tr.end_deg,
-                    });
+            let canon_opt = self
+                .resolve_track_hinge_link(tr, &links)
+                .map(|l| l.canonical_face_id)
+                .or_else(|| self.planar.face_at_point(tr.pt));
+            if let Some(cfid) = canon_opt {
+                if !out.iter().any(|(id, _)| *id == cfid) {
+                    out.push((cfid, tr.keyframes.clone()));
                 }
             }
         }
@@ -9318,8 +9673,21 @@ public class MapiHelper {{\n\
         let support_root = self.effective_support_face_id();
         let ord_ids = self.resolve_face_pts(&self.fold_order_pts);
         let neg_ids = self.resolve_face_pts(&self.negative_fold_pts);
+        let resolved_kfs = self.resolve_keyframe_tracks();
+        let kf_specs: Vec<fold_3d::FoldKeyframeTrack<'_>> = resolved_kfs
+            .iter()
+            .map(|(fid, kfs)| fold_3d::FoldKeyframeTrack {
+                face_id: *fid,
+                keyframes: kfs.as_slice(),
+            })
+            .collect();
         let man_ids = if self.animation_cleared {
             let mut allowed = ord_ids.clone();
+            for &(cfid, _) in &resolved_kfs {
+                if !allowed.contains(&cfid) {
+                    allowed.push(cfid);
+                }
+            }
             if self.manual_fold_enabled {
                 for fid in self.resolve_face_pts(&self.manual_fold_pts) {
                     if !allowed.contains(&fid) {
@@ -9334,7 +9702,6 @@ public class MapiHelper {{\n\
             None
         };
         let prev_base = self.resolve_base_fold_angles();
-        let resolved_tracks = self.resolve_fold_tracks();
         let max_caps = self.resolve_max_caps();
         fold_3d::compute_current_face_angles(
             &self.planar,
@@ -9345,148 +9712,258 @@ public class MapiHelper {{\n\
                 negative_faces: &neg_ids,
                 manual_faces: man_ids.as_deref(),
                 base_angles_rad: &prev_base,
-                fold_tracks: &resolved_tracks,
+                fold_tracks: &[],
+                keyframe_tracks: &kf_specs,
                 max_caps_deg: &max_caps,
                 artwork: None,
             },
         )
     }
 
-    fn recompute_fold_track_timings(&mut self) {
-        let total = self.fold_tracks.len();
-        if total == 0 {
-            return;
-        }
-        let n = total as f64;
-        for (i, tr) in self.fold_tracks.iter_mut().enumerate() {
-            tr.start_t = (i as f64) / n;
-            tr.end_t = ((i + 1) as f64) / n;
-        }
-    }
-
     fn build_fold_steps_ui(&self) -> Vec<viewport_3d::FoldStepUi> {
+        let links = fold_3d::compute_hinge_links(&self.planar, self.effective_support_face_id());
+        let cur_t = (self.fold_progress * 0.5).clamp(0.0, 1.0);
         self.fold_tracks
             .iter()
             .enumerate()
             .map(|(i, tr)| {
-                let label = self
-                    .planar
-                    .face_at_point(tr.pt)
+                let link_opt = self.resolve_track_hinge_link(tr, &links);
+                let child_fid = link_opt
+                    .map(|l| l.child_face_id)
+                    .or_else(|| self.planar.face_at_point(tr.pt));
+                let canon_fid = link_opt
+                    .map(|l| l.canonical_face_id)
+                    .or(child_fid);
+                let label = child_fid
                     .and_then(|fid| self.planar.faces.get(fid))
                     .map(|f| f.label.clone())
                     .unwrap_or_else(|| format!("Área {}", i + 1));
-                let delta = tr.end_deg - tr.start_deg;
                 viewport_3d::FoldStepUi {
                     label,
-                    angle_deg: delta.abs().clamp(0.0, 180.0),
-                    negative: tr.negative,
-                    locked: tr.max_locked,
+                    canonical_face_id: canon_fid,
+                    child_face_id: child_fid,
+                    current_angle_deg: tr.eval_deg(cur_t).clamp(-180.0, 180.0),
+                    keyframes: tr.keyframes.clone(),
                 }
             })
             .collect()
     }
 
+    fn sync_negative_pt_for_face(&mut self, pt: Vec2, is_neg: bool) {
+        if let Some(fid) = self.planar.face_at_point(pt) {
+            if is_neg {
+                if !self
+                    .negative_fold_pts
+                    .iter()
+                    .any(|&p| self.planar.face_at_point(p) == Some(fid))
+                {
+                    self.negative_fold_pts.push(pt);
+                }
+            } else {
+                self.negative_fold_pts
+                    .retain(|&p| self.planar.face_at_point(p) != Some(fid));
+            }
+        }
+    }
+
+    fn apply_active_step_signed_angle(&mut self, signed_deg: f64) -> bool {
+        let sel = self
+            .selected_fold_track
+            .filter(|&i| i < self.fold_tracks.len())
+            .or_else(|| self.fold_tracks.len().checked_sub(1));
+        let Some(idx) = sel else {
+            return false;
+        };
+        let total_f = self.fold_total_frames.clamp(20, 600) as f64;
+        let frame_eps = 0.5 / total_f;
+        let cur_t = ((self.fold_progress * 0.5 * total_f).round() / total_f).clamp(0.0, 1.0);
+        let clamped_deg = signed_deg.clamp(-180.0, 180.0);
+
+        let pt = self.fold_tracks[idx].pt;
+        {
+            let tr = &mut self.fold_tracks[idx];
+            tr.upsert_keyframe(cur_t, clamped_deg, frame_eps);
+            tr.awaiting_initial_angle = false;
+        }
+
+        self.selected_keyframes.clear();
+        self.sync_negative_pt_for_face(pt, clamped_deg < -0.05);
+        self.fold_animating = false;
+        self.fold_auto_finish = false;
+        true
+    }
+
+    fn stamp_keyframe_on_selected(&mut self, override_deg: Option<f64>) -> bool {
+        let sel = self
+            .selected_fold_track
+            .filter(|&i| i < self.fold_tracks.len())
+            .or_else(|| self.fold_tracks.len().checked_sub(1));
+        let Some(idx) = sel else {
+            return false;
+        };
+        let total_f = self.fold_total_frames.clamp(20, 600) as f64;
+        let frame_eps = 0.5 / total_f;
+        let cur_t = ((self.fold_progress * 0.5 * total_f).round() / total_f).clamp(0.0, 1.0);
+        let cur_frame = (cur_t * total_f).round() as u32;
+
+        let links = fold_3d::compute_hinge_links(&self.planar, self.effective_support_face_id());
+        let lbl = self
+            .resolve_track_hinge_link(&self.fold_tracks[idx], &links)
+            .and_then(|l| self.planar.faces.get(l.child_face_id))
+            .map(|f| f.label.clone())
+            .unwrap_or_else(|| format!("#{}", idx + 1));
+
+        let pt = self.fold_tracks[idx].pt;
+        self.push_fold_undo();
+        let deg = {
+            let tr = &mut self.fold_tracks[idx];
+            let d = override_deg.unwrap_or_else(|| tr.eval_deg(cur_t)).clamp(-180.0, 180.0);
+            tr.upsert_keyframe(cur_t, d, frame_eps);
+            tr.awaiting_initial_angle = false;
+            d
+        };
+        self.selected_keyframes.clear();
+        self.sync_negative_pt_for_face(pt, deg < -0.05);
+        self.fold_animating = false;
+        self.fold_auto_finish = false;
+        if self.view_mode != ViewMode::Mode2D {
+            self.ensure_mesh_3d();
+        }
+        let sign_s = if deg > 0.05 { "+" } else { "" };
+        self.status = format!(
+            "Fotograma clave fijado en F{cur_frame} ({sign_s}{deg:.0}°) para Eje #{} («{lbl}»). Mueve el cursor de fotograma para solapar otros dobleces.",
+            idx + 1
+        );
+        true
+    }
+
     fn apply_viewport_3d_result(&mut self, res: viewport_3d::Viewport3DResult) -> bool {
         let mut changed = false;
+        if res.fold_edit_started {
+            self.push_fold_undo();
+            if let (Some(t), Some(previous)) = (res.before_drag_progress, self.fold_undo_stack.last_mut()) {
+                previous.fold_progress = t;
+            }
+        }
+        if let Some(frames) = res.set_frames {
+            self.fold_total_frames = frames.clamp(20, 600);
+            self.fold_animating = false;
+            changed = true;
+        }
         if let Some(idx) = res.select_step {
             if idx < self.fold_tracks.len() {
+                if res.select_keyframe.is_none() && self.selected_fold_track != Some(idx) {
+                    self.selected_keyframes.clear();
+                }
                 self.selected_fold_track = Some(idx);
                 self.fold_animating = false;
-                self.fold_progress = 2.0;
                 changed = true;
             }
         }
-        if let Some(deg) = res.set_active_step_angle {
+        if res.clear_keyframe_selection {
+            self.selected_keyframes.clear();
+        }
+        if let Some((si, ki, additive)) = res.select_keyframe {
+            if self
+                .fold_tracks
+                .get(si)
+                .map_or(false, |tr| ki < tr.keyframes.len())
+            {
+                if additive {
+                    if let Some(pos) = self.selected_keyframes.iter().position(|&x| x == (si, ki)) {
+                        self.selected_keyframes.remove(pos);
+                    } else {
+                        self.selected_keyframes.push((si, ki));
+                    }
+                } else {
+                    self.selected_keyframes.clear();
+                    self.selected_keyframes.push((si, ki));
+                }
+                let total_f = self.fold_total_frames.clamp(20, 600) as f64;
+                let kf = self.fold_tracks[si].keyframes[ki];
+                let kf_f = (kf.t * total_f).round() as u32;
+                let sgn = if kf.angle_deg > 0.05 { "+" } else { "" };
+                self.status = format!(
+                    "Fotograma clave seleccionado: Eje #{} · F{kf_f} ({sgn}{:.0}°). Pulsa Supr o «Borrar clave» para eliminarlo.",
+                    si + 1,
+                    kf.angle_deg
+                );
+            }
+        }
+        if let Some(deg) = res.set_active_step_signed_angle {
+            if self.apply_active_step_signed_angle(deg) {
+                changed = true;
+            }
+        }
+        if res.insert_keyframe_now {
+            if self.stamp_keyframe_on_selected(None) {
+                changed = true;
+            }
+        }
+        if res.insert_zero_keyframe_now {
+            if self.stamp_keyframe_on_selected(Some(0.0)) {
+                changed = true;
+            }
+        }
+        if let Some((si, ki)) = res.delete_specific_keyframe {
+            if self.delete_keyframes_list(vec![(si, ki)]) {
+                changed = true;
+            }
+        }
+        if res.delete_selected_keyframes {
+            if self.delete_selected_keyframes() {
+                changed = true;
+            }
+        }
+        if res.invert_active_step_sign {
             let sel = self
                 .selected_fold_track
                 .filter(|&i| i < self.fold_tracks.len())
                 .or_else(|| self.fold_tracks.len().checked_sub(1));
             if let Some(idx) = sel {
-                let tr = &mut self.fold_tracks[idx];
-                if !tr.max_locked {
-                    let mag = deg.clamp(0.0, 180.0);
-                    let signed = if tr.negative { -mag } else { mag };
-                    tr.end_deg = (tr.start_deg + signed).clamp(-180.0, 180.0);
+                self.push_fold_undo();
+                let current_deg = self.fold_tracks[idx].eval_deg(self.fold_progress * 0.5);
+                self.apply_active_step_signed_angle(-current_deg);
+                changed = true;
+            }
+        }
+        if let Some((step_idx, kf_idx, new_t)) = res.move_keyframe_time {
+            if let Some(tr) = self.fold_tracks.get_mut(step_idx) {
+                if let Some(kf) = tr.keyframes.get_mut(kf_idx) {
+                    kf.t = new_t.clamp(0.0, 1.0);
+                    tr.keyframes
+                        .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+                    tr.awaiting_initial_angle = false;
                     self.fold_animating = false;
-                    self.fold_auto_finish = false;
-                    self.fold_progress = 2.0;
                     changed = true;
                 }
             }
         }
-        if res.toggle_active_step_negative {
-            let sel = self
-                .selected_fold_track
-                .filter(|&i| i < self.fold_tracks.len())
-                .or_else(|| self.fold_tracks.len().checked_sub(1));
-            if let Some(idx) = sel {
-                let pt = self.fold_tracks[idx].pt;
-                let fid_opt = self.planar.face_at_point(pt);
-                let tr = &mut self.fold_tracks[idx];
-                tr.negative = !tr.negative;
-                let mag = (tr.end_deg - tr.start_deg).abs();
-                let signed = if tr.negative { -mag } else { mag };
-                tr.end_deg = (tr.start_deg + signed).clamp(-180.0, 180.0);
-                let is_neg = tr.negative;
-                if let Some(fid) = fid_opt {
-                    if is_neg {
-                        if !self
-                            .negative_fold_pts
-                            .iter()
-                            .any(|&p| self.planar.face_at_point(p) == Some(fid))
-                        {
-                            self.negative_fold_pts.push(pt);
+        if let Some((step_idx, dt)) = res.shift_track_time {
+            if let Some(tr) = self.fold_tracks.get_mut(step_idx) {
+                if !tr.keyframes.is_empty() {
+                    let min_t = tr.keyframes.first().map(|k| k.t).unwrap_or(0.0);
+                    let max_t = tr.keyframes.last().map(|k| k.t).unwrap_or(1.0);
+                    let clamped_dt = dt.clamp(-min_t, 1.0 - max_t);
+                    if clamped_dt.abs() > 1e-6 {
+                        for kf in &mut tr.keyframes {
+                            kf.t = (kf.t + clamped_dt).clamp(0.0, 1.0);
                         }
-                    } else {
-                        self.negative_fold_pts
-                            .retain(|&p| self.planar.face_at_point(p) != Some(fid));
+                        tr.awaiting_initial_angle = false;
+                        self.fold_animating = false;
+                        changed = true;
                     }
                 }
-                self.fold_animating = false;
-                self.fold_progress = 2.0;
-                changed = true;
-            }
-        }
-        if res.toggle_active_step_lock {
-            let sel = self
-                .selected_fold_track
-                .filter(|&i| i < self.fold_tracks.len())
-                .or_else(|| self.fold_tracks.len().checked_sub(1));
-            if let Some(idx) = sel {
-                let pt = self.fold_tracks[idx].pt;
-                let lbl = self
-                    .planar
-                    .face_at_point(pt)
-                    .and_then(|fid| self.planar.faces.get(fid))
-                    .map(|f| f.label.clone())
-                    .unwrap_or_else(|| format!("#{}", idx + 1));
-                let tr = &mut self.fold_tracks[idx];
-                tr.max_locked = !tr.max_locked;
-                let locked = tr.max_locked;
-                let mag = (tr.end_deg - tr.start_deg).abs();
-                let sign_s = if tr.negative { "-" } else { "" };
-                self.fold_animating = false;
-                self.fold_progress = 2.0;
-                self.status = if locked {
-                    format!(
-                        "Doblez #{} («{lbl}») FIJADO en {sign_s}{mag:.0}°. Ahora puedes elegir otra área (empezará en 0°).",
-                        idx + 1
-                    )
-                } else {
-                    format!(
-                        "Doblez #{} («{lbl}») desbloqueado: ya puedes ajustar su ángulo.",
-                        idx + 1
-                    )
-                };
-                changed = true;
             }
         }
         if res.delete_active_step {
+            self.fold_animating = false;
             let sel = self
                 .selected_fold_track
                 .filter(|&i| i < self.fold_tracks.len())
                 .or_else(|| self.fold_tracks.len().checked_sub(1));
             if let Some(idx) = sel {
+                self.push_fold_undo();
                 let removed = self.fold_tracks.remove(idx);
                 if let Some(fid) = self.planar.face_at_point(removed.pt) {
                     self.fold_order_pts
@@ -9494,16 +9971,24 @@ public class MapiHelper {{\n\
                     self.manual_fold_pts
                         .retain(|&p| self.planar.face_at_point(p) != Some(fid));
                 }
-                self.recompute_fold_track_timings();
+                self.selected_keyframes.clear();
                 self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
                 if self.fold_tracks.is_empty() {
                     self.fold_progress = 0.0;
                 }
-                self.status = format!("Doblez #{} eliminado de la animación.", idx + 1);
+                self.status = format!("Doblez #{} eliminado de la animación (los fotogramas clave de los demás dobleces se mantienen intactos).", idx + 1);
                 changed = true;
             }
         }
-        if let Some(fid) = res.picked_face_id {
+        if let Some(hi) = res.picked_hinge_idx {
+            if let Some(h3) = self.cached_mesh_3d.hinges_3d.get(hi).copied() {
+                self.handle_3d_hinge_pick(h3);
+                changed = true;
+            } else if let Some(fid) = res.picked_face_id {
+                self.handle_3d_face_pick(fid, None);
+                changed = true;
+            }
+        } else if let Some(fid) = res.picked_face_id {
             self.handle_3d_face_pick(fid, None);
             changed = true;
         }
@@ -9516,60 +10001,77 @@ public class MapiHelper {{\n\
         changed
     }
 
-    fn add_or_select_fold_step(&mut self, fid: usize, pt: Vec2, lbl: &str) {
-        if let Some(pos) = self
-            .fold_tracks
-            .iter()
-            .position(|t| self.planar.face_at_point(t.pt) == Some(fid))
-        {
+    fn add_or_select_fold_step_by_link(&mut self, link: fold_3d::PlanarHingeLink) {
+        let links = fold_3d::compute_hinge_links(&self.planar, self.effective_support_face_id());
+        let child_fid = link.child_face_id;
+        let Some(child_face) = self.planar.faces.get(child_fid) else {
+            return;
+        };
+        let pt = child_face.centroid;
+        let lbl = child_face.label.clone();
+
+        if let Some(pos) = self.fold_tracks.iter().position(|t| {
+            self.resolve_track_hinge_link(t, &links)
+                .map_or(false, |l| l.canonical_face_id == link.canonical_face_id)
+        }) {
             self.selected_fold_track = Some(pos);
+            self.selected_keyframes.clear();
             self.fold_animating = false;
-            self.fold_progress = 2.0;
-            let tr = self.fold_tracks[pos];
-            let deg = (tr.end_deg - tr.start_deg).abs();
+            let cur_t = (self.fold_progress * 0.5).clamp(0.0, 1.0);
+            let cur_f = (cur_t * self.fold_total_frames.max(20) as f64).round() as u32;
+            let deg = self.fold_tracks[pos].eval_deg(cur_t);
+            let sign_s = if deg > 0.05 { "+" } else { "" };
             self.status = format!(
-                "Doblez #{} («{lbl}») seleccionado ({:.0}°{}). Ajusta su slider o pulsa Fijar.",
+                "Eje #{} («{lbl}») activo en F{cur_f} ({sign_s}{deg:.0}°): arrastra el gizmo sobre el eje para rotar o pulsa «+Clave» (tecla K).",
                 pos + 1,
-                deg,
-                if tr.max_locked { " · fijado" } else { "" }
             );
         } else {
+            self.push_fold_undo();
+            self.animation_cleared = true;
+            if self.fold_pick_mode == FoldPickMode::ManualFold {
+                self.manual_fold_enabled = true;
+                if !self.manual_fold_pts.iter().any(|&p| self.planar.face_at_point(p) == Some(child_fid)) {
+                    self.manual_fold_pts.push(pt);
+                }
+            }
             if !self
                 .fold_order_pts
                 .iter()
-                .any(|&p| self.planar.face_at_point(p) == Some(fid))
+                .any(|&p| self.planar.face_at_point(p) == Some(child_fid))
             {
                 self.fold_order_pts.push(pt);
             }
-            let neg = self
-                .negative_fold_pts
-                .iter()
-                .any(|&p| self.planar.face_at_point(p) == Some(fid));
             let frozen_start_deg = self
                 .base_fold_angles_pts
                 .iter()
-                .find(|&&(p, _)| self.planar.face_at_point(p) == Some(fid))
+                .find(|&&(p, _)| {
+                    self.planar.face_at_point(p) == Some(link.canonical_face_id)
+                })
                 .map(|&(_, rad)| rad.to_degrees())
                 .unwrap_or(0.0);
-            // Every newly chosen area starts at 0° delta (its own slider resets to 0°!),
-            // while ALL previously fixed areas stay rock-solid at their fixed angles!
+
+            let total_f = self.fold_total_frames.clamp(20, 600) as f64;
+            let cur_t = ((self.fold_progress * 0.5 * total_f).round() / total_f).clamp(0.0, 1.0);
+            let cur_f = (cur_t * total_f).round() as u32;
+
+            // NEVER invent an unrequested animation or jump the playhead:
+            // start statically at the current frame `cur_t` and `frozen_start_deg` (0°)!
             self.fold_tracks.push(FoldTrack {
                 pt,
-                start_t: 0.0,
-                end_t: 1.0,
-                start_deg: frozen_start_deg,
-                end_deg: frozen_start_deg,
-                max_locked: false,
-                negative: neg,
+                hinge_pt: Some(link.mid_2d),
+                keyframes: vec![fold_3d::FoldKeyframe {
+                    t: cur_t,
+                    angle_deg: frozen_start_deg,
+                }],
+                awaiting_initial_angle: false,
             });
-            self.recompute_fold_track_timings();
             let n = self.fold_tracks.len();
             self.selected_fold_track = Some(n - 1);
+            self.selected_keyframes.clear();
             self.fold_animating = false;
             self.fold_auto_finish = false;
-            self.fold_progress = 2.0;
             self.status = format!(
-                "Doblez #{n} («{lbl}») listo en 0°: mueve su slider individual (0°–180°) y pulsa «Fijar»."
+                "Eje #{n} («{lbl}») en {frozen_start_deg:.1}° (F{cur_f}, sin animación): gira el gizmo sobre el eje o mueve el fotograma para crear una animación."
             );
         }
         if self.view_mode != ViewMode::Mode2D {
@@ -9577,13 +10079,66 @@ public class MapiHelper {{\n\
         }
     }
 
+    fn add_or_select_fold_step(&mut self, fid: usize, _pt: Vec2, lbl: &str) {
+        let support_id = self.effective_support_face_id();
+        if Some(fid) == support_id {
+            self.status = format!(
+                "«{lbl}» es la cara de Apoyo fija en el suelo. Pincha un eje de doblado o una cara contigua (o cambia primero el Apoyo)."
+            );
+            return;
+        }
+        let links = fold_3d::compute_hinge_links(&self.planar, support_id);
+        if let Some(link) = links
+            .into_iter()
+            .find(|l| l.child_face_id == fid)
+        {
+            self.add_or_select_fold_step_by_link(link);
+        } else {
+            self.status = format!("«{lbl}» no tiene un eje de hendido (línea roja) conectado al Apoyo.");
+        }
+    }
+
+    fn handle_3d_hinge_pick(&mut self, h3: fold_3d::Hinge3D) {
+        let link = fold_3d::PlanarHingeLink {
+            parent_face_id: h3.parent_face_id,
+            child_face_id: h3.child_face_id,
+            canonical_face_id: h3.canonical_face_id,
+            p1_2d: h3.mid_2d,
+            p2_2d: h3.mid_2d,
+            mid_2d: h3.mid_2d,
+        };
+        match self.fold_pick_mode {
+            FoldPickMode::FoldOrder => {
+                self.add_or_select_fold_step_by_link(link);
+            }
+            FoldPickMode::ManualFold => self.add_or_select_fold_step_by_link(link),
+            FoldPickMode::NegativeFold => {
+                self.handle_3d_face_pick(h3.child_face_id, None);
+            }
+            FoldPickMode::None => {}
+        }
+    }
+
     fn action_reset_total_3d(&mut self) {
+        if !self.fold_tracks.is_empty()
+            || !self.fold_order_pts.is_empty()
+            || !self.base_fold_angles_pts.is_empty()
+            || !self.animation_cleared
+            || self.manual_fold_enabled
+            || !self.manual_fold_pts.is_empty()
+            || !self.negative_fold_pts.is_empty()
+            || !self.fold_max_caps_pts.is_empty()
+            || self.fold_progress > 1e-6
+        {
+            self.push_fold_undo();
+        }
         self.animation_cleared = true;
         self.base_fold_angles_pts.clear();
         self.fold_order_pts.clear();
         self.fold_tracks.clear();
         self.fold_max_caps_pts.clear();
         self.selected_fold_track = None;
+        self.selected_keyframes.clear();
         self.negative_fold_pts.clear();
         self.manual_fold_enabled = false;
         self.manual_fold_pts.clear();
@@ -9616,13 +10171,13 @@ public class MapiHelper {{\n\
             match self.fold_pick_mode {
                 FoldPickMode::None => None,
                 FoldPickMode::FoldOrder => {
-                    Some("ORDEN DE DOBLADO: pincha áreas en el orden que deben doblarse (clic de nuevo para quitar)")
+                    Some("ORDEN DE DOBLADO: pincha un eje o área en 3D para rotarlo con el gizmo y fijar fotogramas clave")
                 }
                 FoldPickMode::NegativeFold => {
-                    Some("DOBLADO NEGATIVO: pincha un área para invertir su sentido de doblado")
+                    Some("DOBLADO NEGATIVO: pincha un área o eje para invertir su sentido de rotación")
                 }
                 FoldPickMode::ManualFold => {
-                    Some("DOBLADO MANUAL: pincha las áreas que quieres doblar (solo las seleccionadas se doblan)")
+                    Some("DOBLADO MANUAL: pincha las áreas o ejes que quieres doblar con el gizmo 3D")
                 }
             }
         }
@@ -9646,32 +10201,42 @@ public class MapiHelper {{\n\
                 self.add_or_select_fold_step(fid, pt, &lbl);
             }
             FoldPickMode::NegativeFold => {
+                self.push_fold_undo();
+                let links = fold_3d::compute_hinge_links(&self.planar, self.effective_support_face_id());
                 if let Some(pos) = self
                     .negative_fold_pts
                     .iter()
                     .position(|&p| self.planar.face_at_point(p) == Some(fid))
                 {
                     self.negative_fold_pts.remove(pos);
-                    if let Some(tr) = self
-                        .fold_tracks
-                        .iter_mut()
-                        .find(|t| self.planar.face_at_point(t.pt) == Some(fid))
-                    {
-                        tr.negative = false;
-                        let mag = (tr.end_deg - tr.start_deg).abs();
-                        tr.end_deg = (tr.start_deg + mag).clamp(-180.0, 180.0);
+                    for tr in &mut self.fold_tracks {
+                        let matches = self.planar.face_at_point(tr.pt) == Some(fid)
+                            || tr.hinge_pt.map_or(false, |hp| {
+                                links
+                                    .iter()
+                                    .any(|l| l.child_face_id == fid && l.mid_2d.dist(hp) <= 6.0)
+                            });
+                        if matches {
+                            for kf in &mut tr.keyframes {
+                                kf.angle_deg = kf.angle_deg.abs();
+                            }
+                        }
                     }
                     self.status = format!("Doblado negativo desactivado en «{lbl}» (vuelve a sentido positivo).");
                 } else {
                     self.negative_fold_pts.push(pt);
-                    if let Some(tr) = self
-                        .fold_tracks
-                        .iter_mut()
-                        .find(|t| self.planar.face_at_point(t.pt) == Some(fid))
-                    {
-                        tr.negative = true;
-                        let mag = (tr.end_deg - tr.start_deg).abs();
-                        tr.end_deg = (tr.start_deg - mag).clamp(-180.0, 180.0);
+                    for tr in &mut self.fold_tracks {
+                        let matches = self.planar.face_at_point(tr.pt) == Some(fid)
+                            || tr.hinge_pt.map_or(false, |hp| {
+                                links
+                                    .iter()
+                                    .any(|l| l.child_face_id == fid && l.mid_2d.dist(hp) <= 6.0)
+                            });
+                        if matches {
+                            for kf in &mut tr.keyframes {
+                                kf.angle_deg = -kf.angle_deg.abs();
+                            }
+                        }
                     }
                     self.status = format!("Doblado negativo activado en «{lbl}» (doblará en sentido contrario).");
                 }
@@ -9679,17 +10244,7 @@ public class MapiHelper {{\n\
                     self.ensure_mesh_3d();
                 }
             }
-            FoldPickMode::ManualFold => {
-                self.manual_fold_enabled = true;
-                if !self
-                    .manual_fold_pts
-                    .iter()
-                    .any(|&p| self.planar.face_at_point(p) == Some(fid))
-                {
-                    self.manual_fold_pts.push(pt);
-                }
-                self.add_or_select_fold_step(fid, pt, &lbl);
-            }
+            FoldPickMode::ManualFold => self.add_or_select_fold_step(fid, pt, &lbl),
         }
     }
 
@@ -9702,10 +10257,13 @@ public class MapiHelper {{\n\
     }
 
     fn set_support_face_by_id(&mut self, fid: usize, click_pt: Option<Vec2>) {
-        if let Some(face) = self.planar.faces.get(fid) {
-            let pt = click_pt.unwrap_or(face.centroid);
-            let lbl = face.label.clone();
-            let area = face.area_mm2;
+        if let Some((pt, lbl, area)) = self
+            .planar
+            .faces
+            .get(fid)
+            .map(|face| (click_pt.unwrap_or(face.centroid), face.label.clone(), face.area_mm2))
+        {
+            self.push_fold_undo();
             self.support_face_pt = Some(pt);
             self.picking_support = false;
             self.cam_3d.auto_fitted = false;
@@ -9752,13 +10310,18 @@ public class MapiHelper {{\n\
     fn ensure_mesh_3d(&mut self) {
         use std::hash::{Hash, Hasher};
 
+        self.planar.ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
         let support_root = self.effective_support_face_id();
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
+        let resolved_kfs = self.resolve_keyframe_tracks();
         let manual_ids_vec = if self.animation_cleared {
-            // Modo 100% controlado por el usuario tras "Reset animación":
-            // SOLO se doblan las áreas añadidas explícitamente en Orden de doblado o Doblado manual.
             let mut allowed = fold_order_ids.clone();
+            for &(cfid, _) in &resolved_kfs {
+                if !allowed.contains(&cfid) {
+                    allowed.push(cfid);
+                }
+            }
             if self.manual_fold_enabled {
                 for fid in self.resolve_face_pts(&self.manual_fold_pts) {
                     if !allowed.contains(&fid) {
@@ -9773,7 +10336,6 @@ public class MapiHelper {{\n\
             None
         };
         let base_angles = self.resolve_base_fold_angles();
-        let resolved_tracks = self.resolve_fold_tracks();
         let max_caps = self.resolve_max_caps();
         let artwork_xf = self.artwork.as_ref().map(|a| fold_3d::ArtworkTransform {
             center: a.center,
@@ -9786,6 +10348,7 @@ public class MapiHelper {{\n\
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.planar.revision.hash(&mut hasher);
+        self.planar.base_face_id.hash(&mut hasher);
         self.fold_progress.to_bits().hash(&mut hasher);
         self.board_thickness_mm.to_bits().hash(&mut hasher);
         self.board_material.hash(&mut hasher);
@@ -9798,13 +10361,14 @@ public class MapiHelper {{\n\
             fid.hash(&mut hasher);
             ang.to_bits().hash(&mut hasher);
         }
-        resolved_tracks.len().hash(&mut hasher);
-        for tr in &resolved_tracks {
-            tr.face_id.hash(&mut hasher);
-            tr.start_t.to_bits().hash(&mut hasher);
-            tr.end_t.to_bits().hash(&mut hasher);
-            tr.start_deg.to_bits().hash(&mut hasher);
-            tr.end_deg.to_bits().hash(&mut hasher);
+        resolved_kfs.len().hash(&mut hasher);
+        for (fid, kfs) in &resolved_kfs {
+            fid.hash(&mut hasher);
+            kfs.len().hash(&mut hasher);
+            for kf in kfs {
+                kf.t.to_bits().hash(&mut hasher);
+                kf.angle_deg.to_bits().hash(&mut hasher);
+            }
         }
         max_caps.len().hash(&mut hasher);
         for &(fid, cap) in &max_caps {
@@ -9826,6 +10390,13 @@ public class MapiHelper {{\n\
         let key = hasher.finish();
 
         if self.mesh_3d_key != key {
+            let kf_specs: Vec<fold_3d::FoldKeyframeTrack<'_>> = resolved_kfs
+                .iter()
+                .map(|(fid, kfs)| fold_3d::FoldKeyframeTrack {
+                    face_id: *fid,
+                    keyframes: kfs.as_slice(),
+                })
+                .collect();
             self.cached_mesh_3d = fold_3d::build_folded_mesh_with_options(
                 &self.planar,
                 self.fold_progress,
@@ -9837,7 +10408,8 @@ public class MapiHelper {{\n\
                     negative_faces: &negative_ids,
                     manual_faces: manual_ids_vec.as_deref(),
                     base_angles_rad: &base_angles,
-                    fold_tracks: &resolved_tracks,
+                    fold_tracks: &[],
+                    keyframe_tracks: &kf_specs,
                     max_caps_deg: &max_caps,
                     artwork: artwork_xf,
                 },
@@ -9855,8 +10427,21 @@ public class MapiHelper {{\n\
         let support_root = self.effective_support_face_id();
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
+        let resolved_kfs = self.resolve_keyframe_tracks();
+        let kf_specs: Vec<fold_3d::FoldKeyframeTrack<'_>> = resolved_kfs
+            .iter()
+            .map(|(fid, kfs)| fold_3d::FoldKeyframeTrack {
+                face_id: *fid,
+                keyframes: kfs.as_slice(),
+            })
+            .collect();
         let manual_ids_vec = if self.animation_cleared {
             let mut allowed = fold_order_ids.clone();
+            for &(cfid, _) in &resolved_kfs {
+                if !allowed.contains(&cfid) {
+                    allowed.push(cfid);
+                }
+            }
             if self.manual_fold_enabled {
                 for fid in self.resolve_face_pts(&self.manual_fold_pts) {
                     if !allowed.contains(&fid) {
@@ -9871,7 +10456,6 @@ public class MapiHelper {{\n\
             None
         };
         let base_angles = self.resolve_base_fold_angles();
-        let resolved_tracks = self.resolve_fold_tracks();
         let max_caps = self.resolve_max_caps();
         let artwork_xf = self.artwork.as_ref().map(|a| fold_3d::ArtworkTransform {
             center: a.center,
@@ -9887,7 +10471,7 @@ public class MapiHelper {{\n\
             rgba: &a.pixels,
             multiply: a.multiply,
         });
-        let final_prog = if !resolved_tracks.is_empty() {
+        let final_prog = if !kf_specs.is_empty() {
             2.0
         } else if self.fold_progress > 0.01 {
             self.fold_progress
@@ -9904,7 +10488,8 @@ public class MapiHelper {{\n\
                 negative_faces: &negative_ids,
                 manual_faces: manual_ids_vec.as_deref(),
                 base_angles_rad: &base_angles,
-                fold_tracks: &resolved_tracks,
+                fold_tracks: &[],
+                keyframe_tracks: &kf_specs,
                 max_caps_deg: &max_caps,
                 artwork: artwork_xf,
             },
@@ -10037,6 +10622,7 @@ public class MapiHelper {{\n\
     }
 
     fn action_export_obj(&mut self) {
+        self.planar.ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
         self.ensure_mesh_3d();
         if self.cached_mesh_3d.tris.is_empty() {
             self.status = "No hay caras cerradas para exportar en 3D.".into();
@@ -10061,15 +10647,9 @@ public class MapiHelper {{\n\
     }
 
     fn load_template_doc(&mut self, new_doc: Document, label: &str) {
+        if !self.confirm_replace() { return; }
         let n = new_doc.segments.len();
-        self.doc = new_doc;
-        self.dieboard_group_id = None;
-        self.reset_pallet_state();
-        self.selected.clear();
-        self.draft = None;
-        self.preferred_base_pt = None;
-        self.picking_base = false;
-        self.reset_3d_fold_state();
+        self.replace_document(new_doc);
         self.show_area_names = true;
         self.dims_mode = DimsMode::Principales;
         self.spatial.ensure_fresh(&self.doc);
@@ -10080,6 +10660,7 @@ public class MapiHelper {{\n\
             .and_then(|id| self.planar.faces.iter().find(|f| f.id == id).map(|f| f.centroid));
         self.pending_fit = true;
         self.cam_3d.auto_fitted = false;
+        self.clean_project = Some(self.project_signature());
         self.status = format!("Plantilla generada: {label} ({n} trazos, 1:1 mm).");
     }
 
@@ -10107,6 +10688,14 @@ public class MapiHelper {{\n\
         };
         let orig_w = img.width() as usize;
         let orig_h = img.height() as usize;
+        let limit = ctx.input(|i| i.max_texture_side);
+        let img = if orig_w.max(orig_h) > limit || img.as_raw().len() > project::compressed_pixels::MAX_BYTES {
+            let side = limit.min(8192) as u32;
+            image::DynamicImage::ImageRgba8(img).resize(side, side, image::imageops::FilterType::Triangle).into_rgba8()
+        } else {
+            img
+        };
+        let (orig_w, orig_h) = (img.width() as usize, img.height() as usize);
         let raw_vec = img.into_raw();
         let name = path
             .file_name()
@@ -10129,7 +10718,7 @@ public class MapiHelper {{\n\
             texture: ptex,
             orig_w,
             orig_h,
-            raw_rgba: raw_vec,
+            raw_rgba: raw_vec.into(),
             center: photo_center,
             width_mm: photo_w,
             height_mm: photo_w / aspect,
@@ -10667,6 +11256,11 @@ public class MapiHelper {{\n\
             return;
         };
 
+        let (pw, pl) = kind.dimensions_mm();
+        if !bw.is_finite() || !bl.is_finite() || bw <= 0.0 || bl <= 0.0 || pw * pl / (bw * bl) > 100_000.0 {
+            self.status = "Paletizado: comprueba las medidas. El dibujo admite hasta 100.000 cajas por capa.".into();
+            return;
+        }
         self.pallet_box_w = bw;
         self.pallet_box_l = bl;
         self.doc.push_undo();
@@ -10692,7 +11286,6 @@ public class MapiHelper {{\n\
         let v_idx = sol.variant_index;
         let v_tot = sol.variant_total;
         let v_name = sol.variant_name;
-        let (pw, pl) = kind.dimensions_mm();
 
         self.pallet_group_id = Some(res.pallet_group_id);
         self.pallet_sample_group_id = res.sample_group_id;
@@ -11835,7 +12428,8 @@ public class MapiHelper {{\n\
                         );
                         ui.separator();
 
-                        let shortcuts: [(&str, &str); 23] = [
+                        let shortcuts: [(&str, &str); 24] = [
+                            ("Ctrl+S / Ctrl+O", "Guardar proyecto editable / Abrir diseño"),
                             ("F1 / Tab / Enter", "Editar Ancho, Largo y Alto paramétricos arriba a la izq. (selecciona todo el texto)"),
                             ("S", "Seleccionar · Tab alterna Azul (Corte) / Rojo (Hendido) · Ctrl+A selecciona todo"),
                             ("G", "Mover · G×2 estirar extremo · G×3 prolongar · AltGr+G mover cota · Ctrl+Shift+S copias"),
@@ -11921,7 +12515,7 @@ public class MapiHelper {{\n\
                             ),
                             (
                                 "Exportación 1:1 mm, PDF y Recientes",
-                                "Exporta SVG y DXF a escala exacta 1:1 mm, o genera/envía PDF (1:1 o folio A4) con líneas continuas sólidas y cotas visibles. Los desplegables de Guardar y Recientes se navegan también con ↑↓, Tab y Enter.",
+                                "Ctrl+S guarda el proyecto editable (.tv2.json) con plegado y gráfica. Ctrl+O abre proyectos, SVG y DXF. Exporta en SVG o DXF 1:1, PDF, GLB, OBJ y Blender. Usa ↑↓, Tab y Enter en Guardar y Recientes.",
                             ),
                         ];
 
@@ -12184,6 +12778,10 @@ public class MapiHelper {{\n\
 
 impl eframe::App for CadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.confirm_replace() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let previous_view = self.view_mode;
         let update_start = Instant::now();
         let dt_ms = (update_start - self.last_frame_time).as_secs_f32() * 1000.0;
         self.last_frame_time = update_start;
@@ -12209,7 +12807,7 @@ impl eframe::App for CadApp {
                     self.blend_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.blend_rx = None;
@@ -12235,7 +12833,7 @@ impl eframe::App for CadApp {
                     self.publish_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.publish_rx = None;
@@ -12314,7 +12912,7 @@ impl eframe::App for CadApp {
         let text_muted = if light { Color32::from_rgb(0x47, 0x55, 0x69) } else { Color32::from_rgb(0x94, 0xa3, 0xb8) };
         let brand_col = if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { Color32::from_rgb(0x38, 0xbd, 0xf8) };
 
-        // TOP INTEGRATED CAD TOOLBAR (2 rows of 13 colorful tools + Undo/Redo + Theme + FPS)
+        // CAD toolbar, file actions and viewport controls
         // ====================================================================
         egui::TopBottomPanel::top("cad_toolbar")
             .frame(
@@ -12328,9 +12926,11 @@ impl eframe::App for CadApp {
                     // Undo / Redo (icon-only back/forward arrows) / Reset
                     for is_redo in [false, true] {
                         let enabled = if is_redo {
-                            self.doc.can_redo()
+                            self.doc.can_redo() || !self.fold_redo_stack.is_empty()
                         } else {
-                            self.doc.can_undo() || !self.artwork_undo.is_empty()
+                            self.doc.can_undo()
+                                || !self.artwork_undo.is_empty()
+                                || !self.fold_undo_stack.is_empty()
                         };
                         let (rect, resp) = ui.allocate_exact_size(
                             EguiVec2::new(28.0, 24.0),
@@ -12360,32 +12960,13 @@ impl eframe::App for CadApp {
                             "Deshacer (Ctrl+Z)"
                         };
                         if resp.on_hover_text(tip).clicked() && enabled {
-                            if is_redo {
-                                if self.doc.redo() {
-                                    self.selected.clear();
-                                    self.draft = None;
-                                    self.status = "Rehacer aplicado.".into();
-                                }
-                            } else if self.tool == Tool::Texture && !self.artwork_undo.is_empty() {
-                                self.undo_artwork(ctx);
-                            } else if self.doc.undo() {
-                                self.selected.clear();
-                                self.draft = None;
-                                self.status = "Deshacer aplicado.".into();
-                            }
+                            self.apply_history(ctx, is_redo);
                         }
                     }
                     let reset_col = if light { Color32::from_rgb(0x15, 0x80, 0x3d) } else { Color32::from_rgb(0x4a, 0xde, 0x80) };
-                    if ui.button(RichText::new("Reset").color(reset_col)).clicked() {
-                        self.doc = Document::new();
-                        self.dieboard_group_id = None;
-                        self.reset_pallet_state();
-                        self.selected.clear();
-                        self.draft = None;
-                        self.last_paste = None;
-                        self.preferred_base_pt = None;
-                        self.picking_base = false;
-                        self.reset_3d_fold_state();
+                    if ui.button(RichText::new("Reset").color(reset_col)).clicked() && self.confirm_replace() {
+                        self.replace_document(Document::new());
+                        self.pending_fit = false;
                         self.cam = Camera2D::default();
                         self.status = "Lienzo reiniciado.".into();
                     }
@@ -12402,7 +12983,7 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    // Recientes (cronómetro -> últimos 5 archivos guardados)
+                    // Recientes (cronómetro -> últimos 5 diseños abiertos o guardados)
                     {
                         let recent_popup_id = ui.make_persistent_id("top_recent_files_popup");
                         let recent_idx_id = recent_popup_id.with("kbd_idx");
@@ -12423,7 +13004,7 @@ impl eframe::App for CadApp {
                             egui::StrokeKind::Inside,
                         );
                         icons::draw_recent_stopwatch_icon(p, rect.shrink(2.5), if hovered || is_open { text_primary } else { rec_col });
-                        let resp = resp.on_hover_text("Recientes (últimos 5 archivos guardados)");
+                        let resp = resp.on_hover_text("Recientes (últimos 5 diseños abiertos o guardados)");
                         if resp.clicked() {
                             self.recent_files = templates::load_recent_files();
                             ui.data_mut(|d| d.insert_temp(recent_idx_id, 0usize));
@@ -12484,7 +13065,7 @@ impl eframe::App for CadApp {
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 ui.label(
-                                                    RichText::new("↑↓ / Tab · Enter")
+                                                    RichText::new("Flechas / Tab · Enter")
                                                         .size(11.0)
                                                         .color(text_muted),
                                                 );
@@ -12622,7 +13203,7 @@ impl eframe::App for CadApp {
                                                     rp.text(
                                                         Pos2::new(r_rect.max.x - 12.0, r_rect.center().y),
                                                         egui::Align2::RIGHT_CENTER,
-                                                        "↵",
+                                                        "Intro",
                                                         egui::FontId::proportional(14.0),
                                                         badge_col,
                                                     );
@@ -12639,7 +13220,7 @@ impl eframe::App for CadApp {
                             },
                         );
                         if let Some(p) = open_recent {
-                            self.open_recent_file(p);
+                            self.open_recent_file(ctx, p);
                         }
                     }
 
@@ -12656,8 +13237,8 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { yellow_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_folder_icon(p, rect.shrink(3.0), yellow_ico);
-                        if resp.on_hover_text("Abrir / Importar (SVG, DXF, JSON)").clicked() {
-                            self.action_open_any();
+                        if resp.on_hover_text("Abrir diseño (Ctrl+O) · SVG, DXF, JSON").clicked() {
+                            self.action_open_any(ctx);
                         }
                     }
 
@@ -12672,7 +13253,7 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if is_open || hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if is_open || hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_floppy_icon(p, rect.shrink(3.0), green_ico);
-                        let resp = resp.on_hover_text("Guardar / Exportar (SVG, DXF, PDF, GLB, Blender, Visor Web)");
+                        let resp = resp.on_hover_text("Guardar proyecto (Ctrl+S) / Exportar a SVG, DXF, PDF, GLB, OBJ o Blender");
                         if resp.clicked() {
                             ui.data_mut(|d| d.insert_temp(save_idx_id, 0usize));
                             ui.memory_mut(|m| m.toggle_popup(save_popup_id));
@@ -12684,7 +13265,13 @@ impl eframe::App for CadApp {
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                let save_items: [(&str, &str, &str, Color32); 7] = [
+                                let save_items: [(&str, &str, &str, Color32); 9] = [
+                                    (
+                                        "TV2",
+                                        "Guardar proyecto…  Ctrl+S",
+                                        "Diseño, plegado y gráfica editables (.tv2.json)",
+                                        Color32::from_rgb(0x0d, 0x94, 0x88),
+                                    ),
                                     (
                                         "SVG",
                                         "Guardar SVG (1:1 mm)",
@@ -12708,6 +13295,12 @@ impl eframe::App for CadApp {
                                         "Guardar 3D (.glb)",
                                         "Texturas, animación y posición final",
                                         Color32::from_rgb(0x0d, 0x94, 0x88),
+                                    ),
+                                    (
+                                        "OBJ",
+                                        "Exportar malla (.obj)",
+                                        "Modelo 3D en la posición actual",
+                                        Color32::from_rgb(0x03, 0x84, 0xa2),
                                     ),
                                     (
                                         "BLD",
@@ -12771,7 +13364,7 @@ impl eframe::App for CadApp {
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 ui.label(
-                                                    RichText::new("↑↓ / Tab · Enter")
+                                                    RichText::new("Flechas / Tab · Enter")
                                                         .size(11.0)
                                                         .color(text_muted),
                                                 );
@@ -12796,7 +13389,7 @@ impl eframe::App for CadApp {
                                         };
 
                                         for (idx, (badge, title, subtitle, accent)) in save_items.iter().enumerate() {
-                                            if idx == 3 || idx == 6 {
+                                            if idx == 1 || idx == 4 || idx == 8 {
                                                 ui.separator();
                                             }
                                             let is_sel = idx == sel_idx;
@@ -12804,7 +13397,7 @@ impl eframe::App for CadApp {
                                                 EguiVec2::new(ui.available_width(), 44.0),
                                                 egui::Sense::click(),
                                             );
-                                            if r_resp.hovered() {
+                                            if r_resp.hovered() && ui.input(|i| i.pointer.delta() != EguiVec2::ZERO) {
                                                 sel_idx = idx;
                                             }
                                             let highlighted = is_sel || r_resp.hovered();
@@ -12869,7 +13462,7 @@ impl eframe::App for CadApp {
                                                 rp.text(
                                                     Pos2::new(r_rect.max.x - 12.0, r_rect.center().y),
                                                     egui::Align2::RIGHT_CENTER,
-                                                    "↵",
+                                                    "Intro",
                                                     egui::FontId::proportional(14.0),
                                                     *accent,
                                                 );
@@ -12884,13 +13477,15 @@ impl eframe::App for CadApp {
                             },
                         );
                         match chosen_save_action {
-                            Some(0) => self.action_export_svg(),
-                            Some(1) => self.action_export_dxf(),
-                            Some(2) => self.show_pdf_modal = true,
-                            Some(3) => self.action_export_glb(),
-                            Some(4) => self.action_export_blend(),
-                            Some(5) => self.open_publish_modal(),
-                            Some(6) => self.action_load_artwork(ctx),
+                            Some(0) => self.action_save_project(),
+                            Some(1) => self.action_export_svg(),
+                            Some(2) => self.action_export_dxf(),
+                            Some(3) => self.show_pdf_modal = true,
+                            Some(4) => self.action_export_glb(),
+                            Some(5) => self.action_export_obj(),
+                            Some(6) => self.action_export_blend(),
+                            Some(7) => self.open_publish_modal(),
+                            Some(8) => self.action_load_artwork(ctx),
                             _ => {}
                         }
                     }
@@ -12903,7 +13498,9 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { red_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_plotter_icon(p, rect.shrink(2.5), red_ico);
-                        let _ = resp.on_hover_text("Ploter de corte");
+                        if resp.on_hover_text("Preparar archivo para plóter de corte (DXF 1:1 mm)").clicked() {
+                            self.action_export_dxf();
+                        }
                     }
                     ui.separator();
 
@@ -13091,6 +13688,7 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    self.spatial.ensure_fresh(&self.doc);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -13099,8 +13697,8 @@ impl eframe::App for CadApp {
                                 self.cpu_ms_smooth,
                                 self.fps_smooth,
                                 self.doc.segments.len(),
-                                self.doc.total_cut_length_mm(),
-                                self.doc.total_fold_length_mm()
+                                self.spatial.cut_mm,
+                                self.spatial.fold_mm
                             ))
                             .size(11.5)
                             .color(text_muted),
@@ -13117,601 +13715,621 @@ impl eframe::App for CadApp {
                     Tool::ErasePartial, Tool::Align, Tool::Zoom,
                 ];
 
-                ui.allocate_ui(EguiVec2::new(ui.available_width(), 62.0), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing = EguiVec2::new(3.0, 0.0);
-
-                    // Left: single row of large icon-only CAD tools with bold shortcut key letter at top-right
-                    for &t in &all_tools {
-                        // Place "Doctor" (red cross icon-only) immediately to the left of Zoom
-                        if t == Tool::Zoom {
-                            let red = Color32::from_rgb(0xef, 0x44, 0x44);
-                            let doc_active = self.tool == Tool::Doctor;
-                            let (c_rect, c_resp) = ui.allocate_exact_size(
-                                EguiVec2::new(38.0, 46.0),
-                                egui::Sense::click(),
-                            );
-                            let c_resp = c_resp.on_hover_text(
-                                "Doctor — Elimina líneas duplicadas/superpuestas y abre El dibujante abajo en Opciones",
-                            );
-                            let c_hov = c_resp.hovered();
-                            let cp = ui.painter();
-                            let fill_bg = if doc_active {
-                                Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 52)
-                            } else if c_hov {
-                                btn_hover
-                            } else {
-                                btn_bg
-                            };
-                            cp.rect_filled(c_rect, 6.0, fill_bg);
-                            cp.rect_stroke(
-                                c_rect,
-                                6.0,
-                                Stroke::new(
-                                    if doc_active || c_hov { 1.5_f32 } else { 1.0_f32 },
-                                    if doc_active || c_hov { red } else { btn_border },
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
-                            let ico_r = Rect::from_center_size(c_rect.center(), EguiVec2::splat(24.0));
-                            icons::draw_red_cross_icon(cp, ico_r);
-                            if c_resp.clicked() {
-                                self.set_tool(Tool::Doctor);
-                                self.action_clean_overlaps();
-                            }
-                        }
-
-                        let is_active = self.tool == t
-                            || (t == Tool::Rect && matches!(self.tool, Tool::Circle | Tool::Triangle | Tool::Star));
-                        let accent = t.accent();
-                        let key_badge = t.shortcut_key();
-                        let w = if key_badge.is_some() {
-                            if t == Tool::Move { 50.0 } else { 44.0 }
-                        } else {
-                            38.0
-                        };
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(w, 46.0),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp.on_hover_text(t.shortcut_hint());
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x02, 0x84, 0xc7)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            btn_bg
-                        };
-                        let border = if is_active {
-                            Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
-                        } else if hovered {
-                            Stroke::new(1.0_f32, disp_accent)
-                        } else {
-                            Stroke::new(1.0_f32, btn_border)
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 6.0, bg);
-                        p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
-
-                        let icon_fg = if is_active { Color32::WHITE } else { disp_accent };
-                        let icon_size = if t == Tool::Move {
-                            EguiVec2::new(30.0, 24.0)
-                        } else {
-                            EguiVec2::splat(26.0)
-                        };
-                        if let Some(k) = key_badge {
-                            let icon_center = Pos2::new(rect.center().x - 3.5, rect.center().y + 2.5);
-                            let icon_rect = Rect::from_center_size(icon_center, icon_size);
-                            icons::draw_tool_icon(p, icon_rect, t, icon_fg);
-                            let key_pos = Pos2::new(rect.max.x - 4.0, rect.min.y + 2.5);
-                            let key_font = FontId::proportional(13.0);
-                            p.text(key_pos, Align2::RIGHT_TOP, k, key_font.clone(), icon_fg);
-                            p.text(key_pos + EguiVec2::new(0.75, 0.0), Align2::RIGHT_TOP, k, key_font, icon_fg);
-                        } else {
-                            let icon_rect = Rect::from_center_size(rect.center(), icon_size);
-                            icons::draw_tool_icon(p, icon_rect, t, icon_fg);
-                        }
-
-                        if resp.clicked() {
-                            if t == Tool::Rect {
-                                match self.tool {
-                                    Tool::Rect => self.set_tool(Tool::Circle),
-                                    Tool::Circle => self.set_tool(Tool::Triangle),
-                                    Tool::Triangle => self.set_tool(Tool::Star),
-                                    _ => self.set_tool(Tool::Rect),
+                // Give each group its own row on laptop screens. An egui wrapped
+                // row inherits the tallest widget's height, including separators.
+                let bar_w = ui.available_width();
+                let stacked = bar_w < 2300.0;
+                let layout = if stacked {
+                    egui::Layout::top_down(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(EguiVec2::new(bar_w, if stacked { 110.0 } else { 60.0 }), layout, |ui| {
+                    ui.spacing_mut().item_spacing = EguiVec2::new(3.0, 4.0);
+                    let tool_w = if stacked { bar_w } else { bar_w - 1060.0 };
+                    ui.allocate_ui_with_layout(
+                        EguiVec2::new(tool_w, 46.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let tool_count = (all_tools.len() + 2) as f32;
+                            let button_w = (tool_w / tool_count - 3.0).floor().min(56.0);
+                            for &t in &all_tools {
+                                // Place "Doctor" (red cross icon-only) immediately to the left of Zoom
+                                if t == Tool::Zoom {
+                                    let red = Color32::from_rgb(0xef, 0x44, 0x44);
+                                    let doc_active = self.tool == Tool::Doctor;
+                                    let (c_rect, c_resp) = ui.allocate_exact_size(
+                                        EguiVec2::new(button_w, 46.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let c_resp = c_resp.on_hover_text(
+                                        "Doctor — Elimina líneas duplicadas/superpuestas y abre El dibujante abajo en Opciones",
+                                    );
+                                    let c_hov = c_resp.hovered();
+                                    let cp = ui.painter();
+                                    let fill_bg = if doc_active {
+                                        Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 52)
+                                    } else if c_hov {
+                                        btn_hover
+                                    } else {
+                                        btn_bg
+                                    };
+                                    cp.rect_filled(c_rect, 6.0, fill_bg);
+                                    cp.rect_stroke(
+                                        c_rect,
+                                        6.0,
+                                        Stroke::new(
+                                            if doc_active || c_hov { 1.5_f32 } else { 1.0_f32 },
+                                            if doc_active || c_hov { red } else { btn_border },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let ico_r = Rect::from_center_size(c_rect.center(), EguiVec2::splat(24.0));
+                                    icons::draw_red_cross_icon(cp, ico_r);
+                                    if c_resp.clicked() {
+                                        self.set_tool(Tool::Doctor);
+                                        self.action_clean_overlaps();
+                                    }
                                 }
-                            } else {
-                                self.set_tool(t);
-                            }
-                        }
-                    }
 
-                    // Quick B1 button (right of Zoom): miniature B1 dieline icon
-                    {
-                        let is_active = self.quick_b1_active;
-                        let accent = Color32::from_rgb(0x00, 0xb8, 0xf5);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(52.0, 46.0),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp.on_hover_text("Caja B1 rápida (Ancho × Largo × Alto)");
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x02, 0x84, 0xc7)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            btn_bg
-                        };
-                        let border = if is_active {
-                            Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
-                        } else if hovered {
-                            Stroke::new(1.0_f32, disp_accent)
-                        } else {
-                            Stroke::new(1.0_f32, btn_border)
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 6.0, bg);
-                        p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
-                        let icon_rect = Rect::from_center_size(rect.center(), EguiVec2::new(42.0, 22.0));
-                        icons::draw_b1_box_icon(p, icon_rect, light, is_active);
-                        if resp.clicked() {
-                            self.open_quick_b1();
-                        }
-                    }
-
-                    // Troquel button (wooden die-board frame around current carton/box)
-                    {
-                        let has_board = self.dieboard_group_id.map_or(false, |gid| {
-                            self.doc.segments.iter().any(|s| s.group_id == Some(gid))
-                        });
-                        let accent = Color32::from_rgb(0xd9, 0x77, 0x06);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(68.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp.on_hover_text(
-                            "Aplicar plantilla de troquel (madera): esquinas R10 mm · 40 mm lados · 60 mm arriba con asa 90×30 R15 · 20 mm abajo con taco de pinza de 15 mm",
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if has_board {
-                            if light {
-                                Color32::from_rgb(0xb4, 0x53, 0x09)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if has_board || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
+                                let is_active = self.tool == t
+                                    || (t == Tool::Rect && matches!(self.tool, Tool::Circle | Tool::Triangle | Tool::Star));
+                                let accent = t.accent();
+                                let key_badge = t.shortcut_key();
+                                let w = button_w;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(w, 46.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_text(t.shortcut_hint());
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if is_active {
+                                    if light {
+                                        Color32::from_rgb(0x02, 0x84, 0xc7)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
+                                    }
+                                } else if hovered {
+                                    btn_hover
                                 } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
-
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(44.0, 30.0),
-                        );
-                        icons::draw_troquel_icon(p, icon_rect, light, has_board);
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            "Troquel",
-                            FontId::proportional(12.5),
-                            if has_board && light { Color32::WHITE } else { text_primary },
-                        );
-                        if resp.clicked() {
-                            self.apply_dieboard_template();
-                        }
-                    }
-
-                    // Estampas button (multi-vector reusable stamps attached to cursor)
-                    {
-                        let is_active = self.tool == Tool::Stamp;
-                        let accent = Color32::from_rgb(0x14, 0xb8, 0xa6);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(72.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let resp = resp.on_hover_text(
-                            "Estampas: carga un diseño multi-vector pegado al puntero para colocarlo en el lienzo, o añade el diseño actual con 'Añadir' abajo",
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x0f, 0x76, 0x6e)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if is_active || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
+                                    btn_bg
+                                };
+                                let border = if is_active {
+                                    Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
+                                } else if hovered {
+                                    Stroke::new(1.0_f32, disp_accent)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+                                    Stroke::new(1.0_f32, btn_border)
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 6.0, bg);
+                                p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
 
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(38.0, 30.0),
-                        );
-                        icons::draw_estampas_icon(p, icon_rect, light, is_active);
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            "Estampas",
-                            FontId::proportional(12.5),
-                            if is_active && light { Color32::WHITE } else { text_primary },
-                        );
-                        if resp.clicked() {
-                            self.activate_stamp_tool();
-                        }
-                    }
-
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    // Right: 5 large Library Category Cards — switch the right-side Biblioteca directly (NO modal!)
-                    ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
-                    for cat in CatalogCategory::ALL {
-                        let lib_slug = match cat {
-                            CatalogCategory::Estuches => "folding-box-dielines",
-                            CatalogCategory::Bandejas => "tray-box-dielines",
-                            CatalogCategory::Cajas => "fefco-box-templates",
-                            CatalogCategory::PackMaster => "display-box-dielines",
-                            CatalogCategory::Otros => "ALL",
-                        };
-                        let rgb = cat.accent_rgb();
-                        let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        let is_open = cat != CatalogCategory::Otros && self.library.active_category == lib_slug;
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(98.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_open {
-                            if light {
-                                Color32::from_rgb(0x02, 0x84, 0xc7)
-                            } else {
-                                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if is_open || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
+                                let icon_fg = if is_active { Color32::WHITE } else { disp_accent };
+                                let icon_size = if w < 38.0 {
+                                    EguiVec2::splat(21.0)
+                                } else if t == Tool::Move {
+                                    EguiVec2::new(30.0, 24.0)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 110)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
-
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(40.0, 30.0),
-                        );
-                        icons::draw_category_icon(p, icon_rect, cat, if is_open { Color32::WHITE } else { disp_accent });
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            cat.label(),
-                            FontId::proportional(12.5),
-                            if is_open { Color32::WHITE } else { text_primary },
-                        );
-
-                        if resp
-                            .on_hover_text(format!("Mostrar {} en la Biblioteca (panel derecho)", cat.label()))
-                            .clicked()
-                        {
-                            self.library.active_category = lib_slug.to_string();
-                            self.library.visible_limit = 36;
-                            self.show_catalog_modal = false;
-                            self.status = format!("Biblioteca filtrada: {}.", cat.label());
-                        }
-                    }
-
-                    // Card 'Paletizado' a la derecha de 'Otros': Palé Americano (1200×1000) y Palé Europeo (1200×800)
-                    {
-                        let is_active = self.tool == Tool::Palletize;
-                        let accent = Color32::from_rgb(0x10, 0xb9, 0x81);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(98.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x05, 0x96, 0x69)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if is_active || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
+                                    EguiVec2::splat(26.0)
+                                };
+                                if let Some(k) = key_badge {
+                                    let icon_center = Pos2::new(rect.center().x - 3.5, rect.center().y + 2.5);
+                                    let icon_rect = Rect::from_center_size(icon_center, icon_size);
+                                    icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                                    let key_pos = Pos2::new(rect.max.x - 4.0, rect.min.y + 2.5);
+                                    let key_font = FontId::proportional(13.0);
+                                    p.text(key_pos, Align2::RIGHT_TOP, k, key_font.clone(), icon_fg);
+                                    p.text(key_pos + EguiVec2::new(0.75, 0.0), Align2::RIGHT_TOP, k, key_font, icon_fg);
                                 } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+                                    let icon_rect = Rect::from_center_size(rect.center(), icon_size);
+                                    icons::draw_tool_icon(p, icon_rect, t, icon_fg);
+                                }
 
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(40.0, 28.0),
-                        );
-                        icons::draw_palletize_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            "Paletizado",
-                            FontId::proportional(12.5),
-                            if is_active { Color32::WHITE } else { text_primary },
-                        );
-
-                        if resp
-                            .on_hover_text("Paletizado en planta: Palé Americano (1200×1000) o Palé Europeo (1200×800) con giro óptimo 0°/90° (abajo en Opciones)")
-                            .clicked()
-                        {
-                            self.set_tool(Tool::Palletize);
-                            if let Some((bw, bl, _)) = self.detect_box_footprint_for_pallet(false) {
-                                self.pallet_box_w = bw;
-                                self.pallet_box_l = bl;
+                                if resp.clicked() {
+                                    if t == Tool::Rect {
+                                        match self.tool {
+                                            Tool::Rect => self.set_tool(Tool::Circle),
+                                            Tool::Circle => self.set_tool(Tool::Triangle),
+                                            Tool::Triangle => self.set_tool(Tool::Star),
+                                            _ => self.set_tool(Tool::Rect),
+                                        }
+                                    } else {
+                                        self.set_tool(t);
+                                    }
+                                }
                             }
-                            self.status = "Paletizado activo: elige 'Palé Americano' o 'Palé Europeo' abajo, o dibuja tu rectángulo y pulsa 'Calcular'.".into();
-                        }
-                    }
 
-                    // Card '3D' a la derecha de 'Paletizado': orden de doblado, doblado negativo, doblado manual, vista wire, material y textura 3D
-                    {
-                        let is_active = self.tool == Tool::View3D;
-                        let accent = Color32::from_rgb(0x81, 0x8c, 0xf8);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(82.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x4f, 0x46, 0xe5)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if is_active || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
+                            // Quick B1 button (right of Zoom): miniature B1 dieline icon
+                            {
+                                let is_active = self.quick_b1_active;
+                                let accent = Color32::from_rgb(0x00, 0xb8, 0xf5);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(button_w, 46.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_text("Caja B1 rápida (Ancho × Largo × Alto)");
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if is_active {
+                                    if light {
+                                        Color32::from_rgb(0x02, 0x84, 0xc7)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
+                                    }
+                                } else if hovered {
+                                    btn_hover
                                 } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
-
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(38.0, 28.0),
-                        );
-                        icons::draw_3d_card_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            "3D",
-                            FontId::proportional(12.5),
-                            if is_active { Color32::WHITE } else { text_primary },
-                        );
-
-                        if resp
-                            .on_hover_text("3D: orden de doblado, doblado negativo, doblado manual, vista wire y material (abajo en Opciones)")
-                            .clicked()
-                        {
-                            self.set_tool(Tool::View3D);
-                            self.texture_marker_active = false;
-                            if self.view_mode == ViewMode::Mode2D {
-                                self.view_mode = ViewMode::Split;
-                                self.cam_3d.auto_fitted = false;
-                            }
-                            self.status = "3D activo: elige Apoyo, orden de doblado, doblado manual, vista wire o material abajo.".into();
-                        }
-                    }
-
-                    // Card independiente 'Textura' a la derecha de '3D': imagen, ajustar proporción/giro, espejar, multiplicar y rotulador
-                    {
-                        let is_active = self.tool == Tool::Texture;
-                        let accent = Color32::from_rgb(0xa8, 0x55, 0xf7);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(88.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let bg = if is_active {
-                            if light {
-                                Color32::from_rgb(0x7c, 0x3a, 0xed)
-                            } else {
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
-                            }
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let border = if is_active || hovered {
-                            Stroke::new(1.5_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                if light {
-                                    btn_border
+                                    btn_bg
+                                };
+                                let border = if is_active {
+                                    Stroke::new(1.6_f32, if light { Color32::from_rgb(0x03, 0x69, 0xa1) } else { accent })
+                                } else if hovered {
+                                    Stroke::new(1.0_f32, disp_accent)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
-                                },
-                            )
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(rect, 8.0, bg);
-                        p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
-
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.min.y + 22.0),
-                            EguiVec2::new(38.0, 28.0),
-                        );
-                        icons::draw_texture_card_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 11.0),
-                            Align2::CENTER_CENTER,
-                            "Textura",
-                            FontId::proportional(12.5),
-                            if is_active { Color32::WHITE } else { text_primary },
-                        );
-
-                        if resp
-                            .on_hover_text("Textura: dibujar sobre el troquel, añadir imagen, cartón/blanco, ajustar, espejar y multiplicar")
-                            .clicked()
-                        {
-                            self.set_tool(Tool::Texture);
-                            self.picking_base = false;
-                            self.picking_support = false;
-                            self.fold_pick_mode = FoldPickMode::None;
-                            self.ensure_blank_artwork_for_marker(ctx);
-                            if let Some(art) = &mut self.artwork {
-                                art.visible = true;
+                                    Stroke::new(1.0_f32, btn_border)
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 6.0, bg);
+                                p.rect_stroke(rect, 6.0, border, egui::StrokeKind::Inside);
+                                let icon_rect = Rect::from_center_size(rect.center(), EguiVec2::new((rect.width() - 6.0).min(42.0), 22.0));
+                                icons::draw_b1_box_icon(p, icon_rect, light, is_active);
+                                if resp.clicked() {
+                                    self.open_quick_b1();
+                                }
                             }
-                            self.texture_marker_active = true;
-                            self.editing_artwork = false;
-                            self.status = "Textura activa: usa la barra de dibujo inferior (Mover, Pincel, Rotulador, Flecha, Óvalo, Rect, Texto, Borrador).".into();
-                        }
-                    }
 
-                    // Round '?' Ayuda button aligned at the far right of the toolbar row
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let is_open = self.show_help_modal;
-                        let accent = Color32::from_rgb(0x38, 0xbd, 0xf8);
-                        let disp_accent = if light { darken_for_light(accent) } else { accent };
-                        let (rect, resp) = ui.allocate_exact_size(
-                            EguiVec2::new(56.0, 60.0),
-                            egui::Sense::click(),
-                        );
-                        let hovered = resp.hovered();
-                        let p = ui.painter();
-                        let circle_center = Pos2::new(rect.center().x, rect.min.y + 22.0);
-                        let circle_r = 18.0_f32;
-                        let circle_bg = if is_open {
-                            Color32::from_rgb(0x02, 0x84, 0xc7)
-                        } else if hovered {
-                            btn_hover
-                        } else {
-                            card_bg
-                        };
-                        let circle_border = if is_open || hovered {
-                            Stroke::new(1.8_f32, disp_accent)
-                        } else {
-                            Stroke::new(
-                                1.3_f32,
-                                if light {
-                                    btn_border
+                        },
+                    );
+                    let action_w = ui.available_width();
+                    let category_w = ((action_w - 460.0) / 6.0).floor().clamp(78.0, 98.0);
+                    ui.allocate_ui_with_layout(
+                        EguiVec2::new(action_w, 60.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            // Troquel button (wooden die-board frame around current carton/box)
+                            {
+                                let has_board = self.dieboard_group_id.map_or(false, |gid| {
+                                    self.doc.segments.iter().any(|s| s.group_id == Some(gid))
+                                });
+                                let accent = Color32::from_rgb(0xd9, 0x77, 0x06);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(68.0, 60.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_text(
+                                    "Aplicar plantilla de troquel (madera): esquinas R10 mm · 40 mm lados · 60 mm arriba con asa 90×30 R15 · 20 mm abajo con taco de pinza de 15 mm",
+                                );
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if has_board {
+                                    if light {
+                                        Color32::from_rgb(0xb4, 0x53, 0x09)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                                    }
+                                } else if hovered {
+                                    btn_hover
                                 } else {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150)
-                                },
-                            )
-                        };
-                        p.circle_filled(circle_center, circle_r, circle_bg);
-                        p.circle_stroke(circle_center, circle_r, circle_border);
-                        p.text(
-                            circle_center,
-                            Align2::CENTER_CENTER,
-                            "?",
-                            FontId::proportional(20.0),
-                            if is_open { Color32::WHITE } else { disp_accent },
-                        );
-                        p.text(
-                            Pos2::new(rect.center().x, rect.max.y - 10.0),
-                            Align2::CENTER_CENTER,
-                            "Ayuda",
-                            FontId::proportional(12.0),
-                            if is_open || hovered { disp_accent } else { text_primary },
-                        );
-                        if resp
-                            .on_hover_text("Ayuda: atajos de teclado, herramientas, tips e información del creador")
-                            .clicked()
-                        {
-                            self.show_help_modal = !self.show_help_modal;
-                        }
-                    });
-                    });
+                                    card_bg
+                                };
+                                let border = if has_board || hovered {
+                                    Stroke::new(1.5_f32, disp_accent)
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if light {
+                                            btn_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+                                        },
+                                    )
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 8.0, bg);
+                                p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 22.0),
+                                    EguiVec2::new(44.0, 30.0),
+                                );
+                                icons::draw_troquel_icon(p, icon_rect, light, has_board);
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 11.0),
+                                    Align2::CENTER_CENTER,
+                                    "Troquel",
+                                    FontId::proportional(12.5),
+                                    if has_board && light { Color32::WHITE } else { text_primary },
+                                );
+                                if resp.clicked() {
+                                    self.apply_dieboard_template();
+                                }
+                            }
+
+                            // Estampas button (multi-vector reusable stamps attached to cursor)
+                            {
+                                let is_active = self.tool == Tool::Stamp;
+                                let accent = Color32::from_rgb(0x14, 0xb8, 0xa6);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(72.0, 60.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_text(
+                                    "Estampas: carga un diseño multi-vector pegado al puntero para colocarlo en el lienzo, o añade el diseño actual con 'Añadir' abajo",
+                                );
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if is_active {
+                                    if light {
+                                        Color32::from_rgb(0x0f, 0x76, 0x6e)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                                    }
+                                } else if hovered {
+                                    btn_hover
+                                } else {
+                                    card_bg
+                                };
+                                let border = if is_active || hovered {
+                                    Stroke::new(1.5_f32, disp_accent)
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if light {
+                                            btn_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+                                        },
+                                    )
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 8.0, bg);
+                                p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 22.0),
+                                    EguiVec2::new(38.0, 30.0),
+                                );
+                                icons::draw_estampas_icon(p, icon_rect, light, is_active);
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 11.0),
+                                    Align2::CENTER_CENTER,
+                                    "Estampas",
+                                    FontId::proportional(12.5),
+                                    if is_active && light { Color32::WHITE } else { text_primary },
+                                );
+                                if resp.clicked() {
+                                    self.activate_stamp_tool();
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            // Right: 5 large Library Category Cards — switch the right-side Biblioteca directly (NO modal!)
+                            ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+                            for cat in CatalogCategory::ALL {
+                                let lib_slug = match cat {
+                                    CatalogCategory::Estuches => "folding-box-dielines",
+                                    CatalogCategory::Bandejas => "tray-box-dielines",
+                                    CatalogCategory::Cajas => "fefco-box-templates",
+                                    CatalogCategory::PackMaster => "display-box-dielines",
+                                    CatalogCategory::Otros => "ALL",
+                                };
+                                let rgb = cat.accent_rgb();
+                                let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                let is_open = cat != CatalogCategory::Otros && self.library.active_category == lib_slug;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(category_w, 60.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if is_open {
+                                    if light {
+                                        Color32::from_rgb(0x02, 0x84, 0xc7)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 58)
+                                    }
+                                } else if hovered {
+                                    btn_hover
+                                } else {
+                                    card_bg
+                                };
+                                let border = if is_open || hovered {
+                                    Stroke::new(1.5_f32, disp_accent)
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if light {
+                                            btn_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 110)
+                                        },
+                                    )
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 8.0, bg);
+                                p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 22.0),
+                                    EguiVec2::new(40.0, 30.0),
+                                );
+                                icons::draw_category_icon(p, icon_rect, cat, if is_open { Color32::WHITE } else { disp_accent });
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 11.0),
+                                    Align2::CENTER_CENTER,
+                                    cat.label(),
+                                    FontId::proportional(12.5),
+                                    if is_open { Color32::WHITE } else { text_primary },
+                                );
+
+                                if resp
+                                    .on_hover_text(format!("Mostrar {} en la Biblioteca (panel derecho)", cat.label()))
+                                    .clicked()
+                                {
+                                    self.library.active_category = lib_slug.to_string();
+                                    self.library.visible_limit = 36;
+                                    self.show_catalog_modal = false;
+                                    self.status = format!("Biblioteca filtrada: {}.", cat.label());
+                                }
+                            }
+
+                            // Card 'Paletizado' a la derecha de 'Otros': Palé Americano (1200×1000) y Palé Europeo (1200×800)
+                            {
+                                let is_active = self.tool == Tool::Palletize;
+                                let accent = Color32::from_rgb(0x10, 0xb9, 0x81);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(category_w, 60.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if is_active {
+                                    if light {
+                                        Color32::from_rgb(0x05, 0x96, 0x69)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                                    }
+                                } else if hovered {
+                                    btn_hover
+                                } else {
+                                    card_bg
+                                };
+                                let border = if is_active || hovered {
+                                    Stroke::new(1.5_f32, disp_accent)
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if light {
+                                            btn_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
+                                        },
+                                    )
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 8.0, bg);
+                                p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 22.0),
+                                    EguiVec2::new(40.0, 28.0),
+                                );
+                                icons::draw_palletize_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 11.0),
+                                    Align2::CENTER_CENTER,
+                                    "Paletizado",
+                                    FontId::proportional(12.5),
+                                    if is_active { Color32::WHITE } else { text_primary },
+                                );
+
+                                if resp
+                                    .on_hover_text("Paletizado en planta: Palé Americano (1200×1000) o Palé Europeo (1200×800) con giro óptimo 0°/90° (abajo en Opciones)")
+                                    .clicked()
+                                {
+                                    self.set_tool(Tool::Palletize);
+                                    if let Some((bw, bl, _)) = self.detect_box_footprint_for_pallet(false) {
+                                        self.pallet_box_w = bw;
+                                        self.pallet_box_l = bl;
+                                    }
+                                    self.status = "Paletizado activo: elige 'Palé Americano' o 'Palé Europeo' abajo, o dibuja tu rectángulo y pulsa 'Calcular'.".into();
+                                }
+                            }
+
+                            // Card '3D' a la derecha de 'Paletizado': orden de doblado, doblado negativo, doblado manual, vista wire, material y textura 3D
+                            {
+                                let is_active = self.tool == Tool::View3D;
+                                let accent = Color32::from_rgb(0x81, 0x8c, 0xf8);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(82.0, 60.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if is_active {
+                                    if light {
+                                        Color32::from_rgb(0x4f, 0x46, 0xe5)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                                    }
+                                } else if hovered {
+                                    btn_hover
+                                } else {
+                                    card_bg
+                                };
+                                let border = if is_active || hovered {
+                                    Stroke::new(1.5_f32, disp_accent)
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if light {
+                                            btn_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
+                                        },
+                                    )
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 8.0, bg);
+                                p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 22.0),
+                                    EguiVec2::new(38.0, 28.0),
+                                );
+                                icons::draw_3d_card_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 11.0),
+                                    Align2::CENTER_CENTER,
+                                    "3D",
+                                    FontId::proportional(12.5),
+                                    if is_active { Color32::WHITE } else { text_primary },
+                                );
+
+                                if resp
+                                    .on_hover_text("3D: orden de doblado, doblado negativo, doblado manual, vista wire y material (abajo en Opciones)")
+                                    .clicked()
+                                {
+                                    self.set_tool(Tool::View3D);
+                                    self.texture_marker_active = false;
+                                    if self.view_mode == ViewMode::Mode2D {
+                                        self.view_mode = ViewMode::Split;
+                                        self.cam_3d.auto_fitted = false;
+                                    }
+                                    self.status = "3D activo: elige Apoyo, orden de doblado, doblado manual, vista wire o material abajo.".into();
+                                }
+                            }
+
+                            // Card independiente 'Textura' a la derecha de '3D': imagen, ajustar proporción/giro, espejar, multiplicar y rotulador
+                            {
+                                let is_active = self.tool == Tool::Texture;
+                                let accent = Color32::from_rgb(0xa8, 0x55, 0xf7);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(88.0, 60.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let bg = if is_active {
+                                    if light {
+                                        Color32::from_rgb(0x7c, 0x3a, 0xed)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+                                    }
+                                } else if hovered {
+                                    btn_hover
+                                } else {
+                                    card_bg
+                                };
+                                let border = if is_active || hovered {
+                                    Stroke::new(1.5_f32, disp_accent)
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if light {
+                                            btn_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
+                                        },
+                                    )
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(rect, 8.0, bg);
+                                p.rect_stroke(rect, 8.0, border, egui::StrokeKind::Inside);
+
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(rect.center().x, rect.min.y + 22.0),
+                                    EguiVec2::new(38.0, 28.0),
+                                );
+                                icons::draw_texture_card_icon(p, icon_rect, if is_active { Color32::WHITE } else { disp_accent });
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 11.0),
+                                    Align2::CENTER_CENTER,
+                                    "Textura",
+                                    FontId::proportional(12.5),
+                                    if is_active { Color32::WHITE } else { text_primary },
+                                );
+
+                                if resp
+                                    .on_hover_text("Textura: dibujar sobre el troquel, añadir imagen, cartón/blanco, ajustar, espejar y multiplicar")
+                                    .clicked()
+                                {
+                                    self.set_tool(Tool::Texture);
+                                    self.picking_base = false;
+                                    self.picking_support = false;
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.ensure_blank_artwork_for_marker(ctx);
+                                    if let Some(art) = &mut self.artwork {
+                                        art.visible = true;
+                                    }
+                                    self.texture_marker_active = true;
+                                    self.editing_artwork = false;
+                                    self.status = "Textura activa: usa la barra de dibujo inferior (Mover, Pincel, Rotulador, Flecha, Óvalo, Rect, Texto, Borrador).".into();
+                                }
+                            }
+
+                            // Round '?' Ayuda button aligned at the far right of the toolbar row
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let is_open = self.show_help_modal;
+                                let accent = Color32::from_rgb(0x38, 0xbd, 0xf8);
+                                let disp_accent = if light { darken_for_light(accent) } else { accent };
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    EguiVec2::new(56.0, 60.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                let p = ui.painter();
+                                let circle_center = Pos2::new(rect.center().x, rect.min.y + 22.0);
+                                let circle_r = 18.0_f32;
+                                let circle_bg = if is_open {
+                                    Color32::from_rgb(0x02, 0x84, 0xc7)
+                                } else if hovered {
+                                    btn_hover
+                                } else {
+                                    card_bg
+                                };
+                                let circle_border = if is_open || hovered {
+                                    Stroke::new(1.8_f32, disp_accent)
+                                } else {
+                                    Stroke::new(
+                                        1.3_f32,
+                                        if light {
+                                            btn_border
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150)
+                                        },
+                                    )
+                                };
+                                p.circle_filled(circle_center, circle_r, circle_bg);
+                                p.circle_stroke(circle_center, circle_r, circle_border);
+                                p.text(
+                                    circle_center,
+                                    Align2::CENTER_CENTER,
+                                    "?",
+                                    FontId::proportional(20.0),
+                                    if is_open { Color32::WHITE } else { disp_accent },
+                                );
+                                p.text(
+                                    Pos2::new(rect.center().x, rect.max.y - 10.0),
+                                    Align2::CENTER_CENTER,
+                                    "Ayuda",
+                                    FontId::proportional(12.0),
+                                    if is_open || hovered { disp_accent } else { text_primary },
+                                );
+                                if resp
+                                    .on_hover_text("Ayuda: atajos de teclado, herramientas, tips e información del creador")
+                                    .clicked()
+                                {
+                                    self.show_help_modal = !self.show_help_modal;
+                                }
+                            });
+                        },
+                    );
                 });
             });
 
@@ -15460,39 +16078,41 @@ impl eframe::App for CadApp {
 
                             ui.separator();
 
-                            // 1. Seleccionar orden de doblado (al entrar resetea a 0 la animación pre-existente)
-                            //    Incluye sus sub-herramientas: Doblado negativo y Reset.
+                            // 1. Seleccionar orden de doblado (con gizmo 3D sobre el eje + fotogramas clave solapables)
                             let ord_active = self.fold_pick_mode == FoldPickMode::FoldOrder;
                             let neg_active = self.fold_pick_mode == FoldPickMode::NegativeFold;
                             let ord_group_open = ord_active
                                 || neg_active
+                                || !self.fold_tracks.is_empty()
                                 || !self.fold_order_pts.is_empty()
                                 || !self.negative_fold_pts.is_empty();
-                            let ord_lbl = if self.fold_order_pts.is_empty() {
-                                if ord_active { "Pincha áreas (orden)..." } else { "Orden de doblado" }.to_string()
+                            let ord_lbl = if self.fold_tracks.is_empty() {
+                                if ord_active { "Pincha eje / área..." } else { "Orden de doblado" }.to_string()
                             } else {
-                                format!("Orden de doblado ({})", self.fold_order_pts.len())
+                                format!("Orden de doblado ({})", self.fold_tracks.len())
                             };
                             if opt_mode_btn(ui, &ord_lbl, ord_active, Color32::from_rgb(0x02, 0x84, 0xc7)) {
                                 if ord_active {
                                     self.fold_pick_mode = FoldPickMode::None;
-                                    self.status = "Selección de orden de doblado finalizada.".into();
+                                    self.status = "Selección de orden de doblado finalizada (puedes seguir girando el gizmo 3D y editando fotogramas clave).".into();
                                 } else {
                                     self.picking_base = false;
                                     self.picking_support = false;
                                     self.parts.picking_face = false;
                                     self.editing_artwork = false;
+                                    if self.view_mode == ViewMode::Mode2D {
+                                        self.view_mode = ViewMode::Split;
+                                    }
                                     if self.fold_tracks.is_empty() {
+                                        if !self.animation_cleared || self.fold_progress > 0.0 { self.push_fold_undo(); }
+                                        self.animation_cleared = true;
+                                        self.fold_auto_finish = false;
                                         self.fold_progress = 0.0;
-                                    } else {
-                                        self.fold_progress = 2.0;
                                     }
                                     self.fold_animating = false;
                                     self.fold_pick_mode = FoldPickMode::FoldOrder;
-                                    if self.view_mode != ViewMode::Mode2D {
-                                        self.ensure_mesh_3d();
-                                    }
-                                    self.status = "Orden de doblado: pincha cada área (2D o 3D). Cada doblez tiene su propio slider en 0° y su botón «Fijar».".into();
+                                    self.ensure_mesh_3d();
+                                    self.status = "Orden de doblado: pincha en la imagen 3D para rotar con el gizmo sobre el eje y fijar fotogramas clave solapados.".into();
                                 }
                             }
                             if ord_group_open {
@@ -15512,108 +16132,75 @@ impl eframe::App for CadApp {
                                         self.parts.picking_face = false;
                                         self.editing_artwork = false;
                                         self.fold_pick_mode = FoldPickMode::NegativeFold;
-                                        self.status = "Doblado negativo: pincha un área (2D o 3D) para que doble en valor negativo.".into();
+                                        self.status = "Doblado negativo: pincha un área o eje (2D o 3D) para invertir su sentido de giro.".into();
                                     }
                                 }
-                                // Control individual del doblez seleccionado (cuándo empieza, cuándo acaba, ángulo inicial y final)
+                                // Control compacto en barra superior del doblez seleccionado (Ini / Fin en fotogramas + Ángulo actual + Fijar clave)
                                 if let Some(sel_idx) = self.selected_fold_track {
                                     if sel_idx < self.fold_tracks.len() {
                                         ui.separator();
+                                        let links = fold_3d::compute_hinge_links(&self.planar, self.effective_support_face_id());
                                         let face_lbl = self
-                                            .planar
-                                            .face_at_point(self.fold_tracks[sel_idx].pt)
-                                            .and_then(|fid| self.planar.faces.get(fid))
+                                            .resolve_track_hinge_link(&self.fold_tracks[sel_idx], &links)
+                                            .and_then(|l| self.planar.faces.get(l.child_face_id))
                                             .map(|f| f.label.clone())
                                             .unwrap_or_else(|| format!("#{}", sel_idx + 1));
                                         ui.label(
-                                            RichText::new(format!("#{} ({face_lbl})", sel_idx + 1))
+                                            RichText::new(format!("Eje #{} ({face_lbl})", sel_idx + 1))
                                                 .size(11.0)
                                                 .strong()
-                                                .color(Color32::from_rgb(0x38, 0xbd, 0xf8)),
+                                                .color(Color32::from_rgb(0xfb, 0xbf, 0x24)),
                                         );
-                                        let tr = &mut self.fold_tracks[sel_idx];
-                                        let mut start_pct = (tr.start_t * 100.0).round();
-                                        let mut end_pct = (tr.end_t * 100.0).round();
+                                        let total_f = self.fold_total_frames.clamp(20, 600) as f64;
+                                        let max_f = self.fold_total_frames.clamp(20, 600);
+                                        let cur_t = (self.fold_progress * 0.5).clamp(0.0, 1.0);
                                         let mut changed = false;
-                                        ui.label(RichText::new("Ini:").size(10.5).color(text_muted));
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(&mut start_pct)
-                                                    .range(0.0..=100.0)
-                                                    .speed(1.0)
-                                                    .max_decimals(0)
-                                                    .suffix("%"),
-                                            )
-                                            .changed()
-                                        {
-                                            tr.start_t = (start_pct / 100.0).clamp(0.0, 1.0);
-                                            if tr.end_t < tr.start_t {
-                                                tr.end_t = tr.start_t;
+                                        let mut stamp_now = false;
+                                        let tr = &self.fold_tracks[sel_idx];
+                                        let mut edit = viewport_3d::Viewport3DResult::default();
+                                        if !tr.keyframes.is_empty() {
+                                            let last = tr.keyframes.len() - 1;
+                                            for (ki, label) in [(0, "Ini"), (last, "Fin")] {
+                                                if ki == 0 && label == "Fin" { break; }
+                                                let min = if ki == 0 { 0 } else {
+                                                    (tr.keyframes[ki-1].t * total_f).round() as u32 + 1
+                                                };
+                                                let max = if ki == last { max_f } else {
+                                                    ((tr.keyframes[ki+1].t * total_f).round() as u32).saturating_sub(1)
+                                                };
+                                                let mut f = (tr.keyframes[ki].t * total_f).round() as u32;
+                                                ui.label(RichText::new(label).size(12.0).color(text_muted));
+                                                let response = ui.add_enabled(min <= max, egui::DragValue::new(&mut f)
+                                                    .range(min..=max.max(min)).clamp_existing_to_range(false)
+                                                    .speed(1.0).prefix("F"))
+                                                    .on_hover_text("Ajusta el fotograma sin cruzar las claves vecinas");
+                                                edit.fold_edit_started |= viewport_3d::edit_started(&response);
+                                                if response.changed() {
+                                                    edit.move_keyframe_time = Some((sel_idx, ki, f as f64 / total_f));
+                                                }
                                             }
-                                            changed = true;
                                         }
-                                        ui.label(RichText::new("Fin:").size(10.5).color(text_muted));
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(&mut end_pct)
-                                                    .range(0.0..=100.0)
-                                                    .speed(1.0)
-                                                    .max_decimals(0)
-                                                    .suffix("%"),
-                                            )
-                                            .changed()
-                                        {
-                                            tr.end_t = (end_pct / 100.0).clamp(tr.start_t, 1.0);
-                                            changed = true;
+                                        let mut cur_deg = tr.eval_deg(cur_t);
+                                        ui.label(RichText::new("Áng").size(12.0).color(text_muted));
+                                        let response = ui.add(egui::DragValue::new(&mut cur_deg)
+                                            .range(-180.0..=180.0).speed(5.0).max_decimals(1).suffix("°"))
+                                            .on_hover_text("Ángulo sobre el eje en el fotograma actual");
+                                        edit.fold_edit_started |= viewport_3d::edit_started(&response);
+                                        if response.changed() { edit.set_active_step_signed_angle = Some(cur_deg); }
+                                        changed |= self.apply_viewport_3d_result(edit);
+                                        if opt_action_btn(ui, "+Clave", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                            stamp_now = true;
                                         }
-                                        ui.label(RichText::new("Áng:").size(10.5).color(text_muted));
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(&mut tr.start_deg)
-                                                    .range(-180.0..=180.0)
-                                                    .speed(5.0)
-                                                    .max_decimals(0)
-                                                    .suffix("°"),
-                                            )
-                                            .on_hover_text("Ángulo inicial del doblez")
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                        ui.label(RichText::new("→").size(10.5).color(text_muted));
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(&mut tr.end_deg)
-                                                    .range(-180.0..=180.0)
-                                                    .speed(5.0)
-                                                    .max_decimals(0)
-                                                    .suffix("°"),
-                                            )
-                                            .on_hover_text("Ángulo final / máximo del doblez")
-                                            .changed()
-                                        {
-                                            tr.max_locked = true;
-                                            changed = true;
-                                        }
-                                        let lock_now = tr.max_locked;
-                                        if opt_mode_btn(
-                                            ui,
-                                            if lock_now { "Fijado" } else { "Fijar" },
-                                            lock_now,
-                                            Color32::from_rgb(0xd9, 0x77, 0x06),
-                                        ) {
-                                            tr.max_locked = !tr.max_locked;
-                                            changed = true;
+                                        if stamp_now {
+                                            if self.stamp_keyframe_on_selected(None) {
+                                                changed = true;
+                                            }
                                         }
                                         if opt_action_btn(ui, "×", Color32::from_rgb(0x64, 0x74, 0x8b)) {
-                                            let rem = self.fold_tracks.remove(sel_idx);
-                                            if let Some(fid) = self.planar.face_at_point(rem.pt) {
-                                                self.fold_order_pts.retain(|&p| self.planar.face_at_point(p) != Some(fid));
-                                                self.manual_fold_pts.retain(|&p| self.planar.face_at_point(p) != Some(fid));
-                                            }
-                                            self.recompute_fold_track_timings();
-                                            self.selected_fold_track = self.fold_tracks.len().checked_sub(1);
-                                            changed = true;
+                                            changed |= self.apply_viewport_3d_result(viewport_3d::Viewport3DResult {
+                                                delete_active_step: true,
+                                                ..Default::default()
+                                            });
                                         }
                                         if changed && self.view_mode != ViewMode::Mode2D {
                                             self.ensure_mesh_3d();
@@ -15652,14 +16239,25 @@ impl eframe::App for CadApp {
                                     self.picking_base = false;
                                     self.picking_support = false;
                                     self.parts.picking_face = false;
+                                    if !self.manual_fold_enabled || !self.animation_cleared { self.push_fold_undo(); }
                                     self.manual_fold_enabled = true;
+                                    self.animation_cleared = true;
+                                    self.fold_animating = false;
+                                    self.fold_auto_finish = false;
+                                    if self.fold_tracks.is_empty() {
+                                        self.fold_progress = 0.0;
+                                    }
                                     self.fold_pick_mode = FoldPickMode::ManualFold;
-                                    self.status = "Doblado manual: pincha las áreas (2D o 3D) que quieres doblar; solo esas se doblarán.".into();
+                                    if self.view_mode != ViewMode::Mode2D {
+                                        self.ensure_mesh_3d();
+                                    }
+                                    self.status = "Doblado manual: pincha las áreas o ejes (2D o 3D) que quieres doblar; nada se anima hasta que tú fijes fotogramas clave.".into();
                                 }
                             }
                             if self.manual_fold_enabled
                                 && opt_action_btn(ui, "Todas", Color32::from_rgb(0x64, 0x74, 0x8b))
                             {
+                                self.push_fold_undo();
                                 self.manual_fold_enabled = false;
                                 self.manual_fold_pts.clear();
                                 self.animation_cleared = false;
@@ -15673,6 +16271,7 @@ impl eframe::App for CadApp {
                             // controlada por el usuario (pulsar de nuevo en 0% deja el troquel completamente plano).
                             if opt_action_btn(ui, "Reset animación", Color32::from_rgb(0xef, 0x44, 0x44)) {
                                 if self.fold_progress > 1e-6 {
+                                    self.push_fold_undo();
                                     let current_angles = self.current_fold_angles_vec();
                                     self.base_fold_angles_pts = current_angles
                                         .into_iter()
@@ -15685,6 +16284,7 @@ impl eframe::App for CadApp {
                                     self.fold_tracks.clear();
                                     self.fold_max_caps_pts.clear();
                                     self.selected_fold_track = None;
+                                    self.selected_keyframes.clear();
                                     self.negative_fold_pts.clear();
                                     self.manual_fold_enabled = false;
                                     self.manual_fold_pts.clear();
@@ -15708,6 +16308,7 @@ impl eframe::App for CadApp {
 
                             // Animación automática: la app completa el montaje hasta la posición final (90°)
                             if opt_action_btn(ui, "Animación automática", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
+                                self.push_fold_undo();
                                 self.animation_cleared = false;
                                 self.manual_fold_enabled = false;
                                 self.manual_fold_pts.clear();
@@ -15715,6 +16316,7 @@ impl eframe::App for CadApp {
                                 self.fold_tracks.clear();
                                 self.fold_max_caps_pts.clear();
                                 self.selected_fold_track = None;
+                                self.selected_keyframes.clear();
                                 self.fold_pick_mode = FoldPickMode::None;
                                 if self.fold_progress >= 0.99 {
                                     self.fold_progress = 0.0;
@@ -16247,6 +16849,13 @@ impl eframe::App for CadApp {
         // FIXED LEFT VERTICAL DOCK: BIBLIOTECA + CAMBIAR PIEZAS
         // ====================================================================
         self.show_left_vertical_dock(ctx);
+        if self.view_mode != previous_view {
+            self.pending_fit = true;
+            self.cam_3d.auto_fitted = false;
+            if self.view_mode != ViewMode::Mode2D {
+                self.ensure_mesh_3d();
+            }
+        }
 
         // ====================================================================
         // OPTIONAL SPLIT-SCREEN 3D PANEL (when ViewMode::Split)
@@ -16272,6 +16881,16 @@ impl eframe::App for CadApp {
         let max_anim_prog_3d = self.max_anim_progress();
         let fold_steps_ui_3d = self.build_fold_steps_ui();
         let active_step_idx_3d = self.selected_fold_track;
+        let show_fold_gizmo_3d = !self.picking_support
+            && !self.picking_base
+            && (self.tool == Tool::View3D
+                || self.fold_pick_mode != FoldPickMode::None
+                || !self.fold_tracks.is_empty());
+        let picking_fold_axis_3d = !self.picking_support
+            && matches!(
+                self.fold_pick_mode,
+                FoldPickMode::FoldOrder | FoldPickMode::ManualFold | FoldPickMode::NegativeFold
+            );
         let mut vp3d_res_split = viewport_3d::Viewport3DResult::default();
         self.mouse_over_3d = false;
 
@@ -16281,8 +16900,9 @@ impl eframe::App for CadApp {
         if self.view_mode == ViewMode::Split {
             egui::SidePanel::right("cad_3d_split_panel")
                 .resizable(true)
-                .default_width(540.0)
+                .default_width((ctx.available_rect().width() * 0.5).clamp(260.0, 540.0))
                 .min_width(260.0)
+                .max_width((ctx.available_rect().width() - 355.0).max(260.0))
                 .frame(
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(0x14, 0x1b, 0x26))
@@ -16297,9 +16917,13 @@ impl eframe::App for CadApp {
                         &mut self.fold_animating,
                         &mut self.fold_anim_dir,
                         &mut self.fold_step_5deg,
+                        &mut self.fold_total_frames,
                         max_anim_prog_3d,
                         &fold_steps_ui_3d,
                         active_step_idx_3d,
+                        &self.selected_keyframes,
+                        show_fold_gizmo_3d,
+                        picking_fold_axis_3d,
                         self.light_canvas,
                         self.wireframe_3d,
                         exterior_tex_3d,
@@ -16339,9 +16963,13 @@ impl eframe::App for CadApp {
                         &mut self.fold_animating,
                         &mut self.fold_anim_dir,
                         &mut self.fold_step_5deg,
+                        &mut self.fold_total_frames,
                         max_anim_prog_3d,
                         &fold_steps_ui_3d,
                         active_step_idx_3d,
+                        &self.selected_keyframes,
+                        show_fold_gizmo_3d,
+                        picking_fold_axis_3d,
                         self.light_canvas,
                         self.wireframe_3d,
                         exterior_tex_3d,
@@ -18339,13 +18967,14 @@ impl eframe::App for CadApp {
                 if let Some(art) = &self.artwork {
                     renderer_2d::draw_artwork_underlay(&painter, canvas_rect, &self.cam, &self.planar, art);
                 }
+                self.spatial.ensure_fresh(&self.doc);
                 renderer_2d::draw_cad_entities(
                     &painter,
                     canvas_rect,
                     &self.cam,
                     &self.doc,
                     &self.selected,
-                    self.dim_scale,
+                    &self.spatial,
                     self.light_canvas,
                 );
                 // Live preview while dragging a raster Oval, Rect, or Arrow on the canvas
@@ -19040,7 +19669,8 @@ impl eframe::App for CadApp {
 
                 // Blender-style 2D Orientation / Rotation Gizmo in top-right corner of the 2D canvas
                 {
-                    let gizmo_anchor = Pos2::new(canvas_rect.max.x - 14.0, canvas_rect.min.y + RULER_SIZE + 12.0);
+                    let top = if canvas_rect.width() < 570.0 { 56.0 } else { 12.0 };
+                    let gizmo_anchor = Pos2::new(canvas_rect.max.x - 14.0, canvas_rect.min.y + RULER_SIZE + top);
                     let g_bg = if self.light_canvas {
                         Color32::from_rgba_unmultiplied(0xf1, 0xf5, 0xf9, 230)
                     } else {
@@ -19223,6 +19853,7 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    let compact_dims = canvas_rect.width() < 445.0;
                     let hud_anchor = Pos2::new(
                         canvas_rect.min.x + RULER_SIZE + 10.0,
                         canvas_rect.min.y + RULER_SIZE + 10.0,
@@ -19273,7 +19904,7 @@ impl eframe::App for CadApp {
                                             let out = ui.add_enabled_ui(enabled, |ui| {
                                                 egui::TextEdit::singleline(buf)
                                                     .id(id)
-                                                    .desired_width(54.0)
+                                                    .desired_width(if compact_dims { 42.0 } else { 54.0 })
                                                     .font(FontId::proportional(13.0))
                                                     .hint_text("—")
                                                     .show(ui)
@@ -19342,7 +19973,7 @@ impl eframe::App for CadApp {
 
                                         let r_w = draw_field(
                                             ui,
-                                            "Ancho:",
+                                            if compact_dims { "An" } else { "Ancho:" },
                                             w_col,
                                             w_id,
                                             &mut self.param_w_buf,
@@ -19350,7 +19981,7 @@ impl eframe::App for CadApp {
                                         );
                                         let r_l = draw_field(
                                             ui,
-                                            "Largo:",
+                                            if compact_dims { "L" } else { "Largo:" },
                                             l_col,
                                             l_id,
                                             &mut self.param_l_buf,
@@ -19358,7 +19989,7 @@ impl eframe::App for CadApp {
                                         );
                                         let r_h = draw_field(
                                             ui,
-                                            "Alto:",
+                                            if compact_dims { "Al" } else { "Alto:" },
                                             h_col,
                                             h_id,
                                             &mut self.param_h_buf,
@@ -19404,9 +20035,14 @@ impl eframe::App for CadApp {
                         .bbox
                         .map(|(a, b)| (b.x - a.x, b.y - a.y))
                         .unwrap_or((0.0, 0.0));
-                    let cut_len = self.doc.total_cut_length_mm().max(0.0);
-                    let fold_len = self.doc.total_fold_length_mm().max(0.0);
-                    let metrics_txt = format!(
+                    self.spatial.ensure_fresh(&self.doc);
+                    let cut_len = self.spatial.cut_mm;
+                    let fold_len = self.spatial.fold_mm;
+                    let metrics_txt = if canvas_rect.width() < 585.0 {
+                        format!("{} caras · {} bisagras · {w_mm:.1} × {h_mm:.1} mm",
+                            self.planar.faces.len(), self.planar.hinges.len())
+                    } else {
+                        format!(
                         "Caras: {} · Bisagras: {} · Pliego: {:.1} × {:.1} mm · {} trazos · Corte {:.0} mm · Hendido {:.0} mm",
                         self.planar.faces.len(),
                         self.planar.hinges.len(),
@@ -19415,7 +20051,8 @@ impl eframe::App for CadApp {
                         self.doc.segments.len(),
                         cut_len,
                         fold_len
-                    );
+                        )
+                    };
                     let hud_col = if self.light_canvas {
                         Color32::from_rgba_unmultiplied(0x33, 0x41, 0x55, 210)
                     } else {
@@ -19606,6 +20243,7 @@ impl CadApp {
         };
         match self.library.load_document(entry_idx) {
             Ok(new_doc) => {
+                if !self.confirm_replace() { return; }
                 if !self.doc.segments.is_empty() {
                     self.doc.push_undo();
                 }
@@ -19617,14 +20255,8 @@ impl CadApp {
                 self.doc.texts = new_doc.texts;
                 self.doc.next_id = new_doc.next_id;
                 self.doc.mark_changed();
-
-                self.selected.clear();
-                self.draft = None;
-                self.preferred_base_pt = None;
-                self.picking_base = false;
-                self.reset_3d_fold_state();
+                self.reset_document_state();
                 self.board_thickness_mm = meta.2.thickness_mm();
-                self.parts.reset_all();
                 self.library.active_model_num = Some(meta.0);
 
                 self.spatial.ensure_fresh(&self.doc);
@@ -19640,6 +20272,7 @@ impl CadApp {
                     self.ensure_mesh_3d();
                 }
                 self.pending_fit = true;
+                self.clean_project = Some(self.project_signature());
                 self.status = format!(
                     "Modelo cargado: {} ({} · {}).",
                     meta.1,
@@ -19677,7 +20310,8 @@ impl CadApp {
         // ====================================================================
         // PANEL IZQUIERDO FIJO: CAMBIAR PIEZAS
         // ====================================================================
-        egui::SidePanel::left("cad_parts_left_panel")
+        if self.view_mode != ViewMode::Split || ctx.available_rect().width() >= 1280.0 {
+            egui::SidePanel::left("cad_parts_left_panel")
             .resizable(false)
             .exact_width(248.0)
             .frame(
@@ -19689,6 +20323,7 @@ impl CadApp {
             .show(ctx, |ui| {
                 self.render_cambiar_piezas_section(ui, &mut clicked_part);
             });
+        }
 
         // ====================================================================
         // PANEL DERECHO FIJO: BIBLIOTECA (solo previsualización 2D)

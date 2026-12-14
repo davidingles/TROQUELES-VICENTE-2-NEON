@@ -9,6 +9,23 @@ use serde_json::Value;
 use crate::io_cad;
 use crate::model::{Document, Segment, StrokeKind, Vec2};
 
+include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
+
+fn read_catalog(dir: &Path, key: &str) -> std::io::Result<String> {
+    use std::io::Read;
+    match fs::read_to_string(dir.join(key)) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let Some((_, bytes)) = CATALOG.iter().find(|(name, _)| *name == key) else {
+                return Err(error);
+            };
+            let mut text = String::new();
+            flate2::read::ZlibDecoder::new(*bytes).read_to_string(&mut text)?;
+            Ok(text)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardCode {
     C1,
@@ -192,9 +209,9 @@ impl LibraryState {
         }
         self.initialized = true;
         self.favorites = load_favorites();
-        let Some(assets) = locate_legacy_assets_dir() else {
-            return;
-        };
+        let assets = locate_legacy_assets_dir().unwrap_or_else(|| {
+            std::env::current_exe().map(|p| p.with_file_name("assets")).unwrap_or_else(|_| PathBuf::from("assets"))
+        });
         self.assets_dir = Some(assets.clone());
 
         // 1. User models (assets/user-models/*.json)
@@ -216,14 +233,12 @@ impl LibraryState {
         }
 
         // 2. Automount trays (assets/automount-trays.js)
-        let trays_path = assets.join("automount-trays.js");
-        if let Ok(text) = fs::read_to_string(&trays_path) {
+        if let Ok(text) = read_catalog(&assets, "automount-trays.js") {
             self.entries.extend(parse_automount_trays(&text));
         }
 
         // 3. Pacdora master index (assets/pacdora-catalog/catalog-index.js)
-        let idx_path = assets.join("pacdora-catalog").join("catalog-index.js");
-        if let Ok(text) = fs::read_to_string(&idx_path) {
+        if let Ok(text) = read_catalog(&assets, "pacdora-catalog/catalog-index.js") {
             if let Some((shards, models)) = parse_pacdora_index(&text) {
                 self.shard_paths = shards;
                 self.entries.extend(models);
@@ -435,7 +450,7 @@ impl LibraryState {
             .unwrap_or_else(|| format!("assets/pacdora-catalog/{shard_key}.js"));
         let rel_clean = rel.strip_prefix("assets/").unwrap_or(&rel);
         let full_path = assets.join(rel_clean);
-        let text = fs::read_to_string(&full_path)
+        let text = read_catalog(assets, rel_clean)
             .map_err(|e| format!("Error leyendo catálogo {}: {e}", full_path.display()))?;
         let map = parse_pacdora_shard(&text)?;
         self.shard_cache.insert(shard_key.to_string(), map);
@@ -486,7 +501,32 @@ fn locate_legacy_assets_dir() -> Option<PathBuf> {
 
     candidates
         .into_iter()
-        .find(|p| p.join("pacdora-catalog").join("catalog-index.js").is_file())
+        .find(|p| p.join("user-models").is_dir() || p.join("pacdora-catalog").join("catalog-index.js").is_file())
+}
+
+#[test]
+fn embedded_catalog_works_without_assets_folder() {
+    let dir = Path::new("target/no-external-catalog");
+    let index = read_catalog(dir, "pacdora-catalog/catalog-index.js").unwrap();
+    let (shards, entries) = parse_pacdora_index(&index).unwrap();
+    assert!(!entries.is_empty());
+    let mut loaded = HashSet::new();
+    for path in shards.values() {
+        let text = read_catalog(dir, path.trim_start_matches("assets/")).unwrap();
+        let models = parse_pacdora_shard(&text).unwrap();
+        loaded.extend(models.keys().copied());
+    }
+    let missing: Vec<_> = entries.iter().filter(|e| !loaded.contains(&e.num)).map(|e| e.num).collect();
+    println!("Catálogo integrado: {} modelos, {} archivos", entries.len(), shards.len());
+    assert!(missing.is_empty(), "Modelos sin geometría: {missing:?}");
+    let trays = parse_automount_trays(&read_catalog(dir, "automount-trays.js").unwrap());
+    assert!(!trays.is_empty());
+    for entry in &trays {
+        if let LibrarySource::AutomountSvg(svg) = &entry.source {
+            io_cad::import_svg(svg).unwrap_or_else(|e| panic!("{}: {e}", entry.name));
+        }
+    }
+    println!("Bandejas integradas: {}", trays.len());
 }
 
 fn favorites_path() -> PathBuf {
