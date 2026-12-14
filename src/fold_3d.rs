@@ -1933,6 +1933,7 @@ pub fn export_animated_glb(
 
     let mut parent_face: Vec<Option<usize>> = vec![None; n_faces];
     let mut children_faces: Vec<Vec<usize>> = vec![Vec::new(); n_faces];
+    let mut bfs_depth: Vec<usize> = vec![0; n_faces];
     let mut visited = vec![false; n_faces];
     let mut hinge_origin_cad: Vec<Vec3> = vec![origin_cad; n_faces];
     let mut hinge_axis_cad: Vec<Vec3> = vec![Vec3::new(1.0, 0.0, 0.0); n_faces];
@@ -1950,6 +1951,7 @@ pub fn export_animated_glb(
             }
             visited[child] = true;
             parent_face[child] = Some(parent);
+            bfs_depth[child] = bfs_depth[parent] + 1;
             children_faces[parent].push(child);
 
             let child_c = planar.faces[child].centroid;
@@ -2318,14 +2320,88 @@ pub fn export_animated_glb(
         }
     }
 
-    // Helper: evaluate joint angles + Root_Apoyo re-grounding transform at any `progress`
-    let eval_pose = |progress: f64| -> (Vec<f64>, [f32; 3], [f32; 4]) {
+    // Check if the configured fold options actually produce animation motion across [0..=max_progress].
+    // If every bone stays frozen (e.g. after "Reset animación" with frozen base_angles_rad, or single-keyframe
+    // static tracks, or empty manual_faces), synthesize a smooth staged fold from flat (0°) -> target pose
+    // so the exported .glb and .blend ALWAYS play a real folding animation!
+    let eval_raw_angles = |progress: f64| -> Vec<f64> {
         let mut angles = vec![0.0_f64; n_faces];
         for (fid, ang) in compute_current_face_angles(planar, progress, eff_opts) {
             if fid < n_faces {
                 angles[fid] = ang;
             }
         }
+        angles
+    };
+    let mut min_ang = vec![f64::INFINITY; n_faces];
+    let mut max_ang = vec![f64::NEG_INFINITY; n_faces];
+    for step in 0..=8 {
+        let p = max_progress * (step as f64) / 8.0;
+        let angs = eval_raw_angles(p);
+        for fid in 0..n_faces {
+            min_ang[fid] = min_ang[fid].min(angs[fid]);
+            max_ang[fid] = max_ang[fid].max(angs[fid]);
+        }
+    }
+    let has_real_motion = (0..n_faces).any(|fid| {
+        parent_face[fid].is_some() && (max_ang[fid] - min_ang[fid]) > 0.5_f64.to_radians()
+    });
+    let synth_target_angles: Option<Vec<f64>> = if has_real_motion {
+        None
+    } else {
+        let end_raw = eval_raw_angles(max_progress);
+        let any_nonzero = (0..n_faces)
+            .any(|fid| parent_face[fid].is_some() && end_raw[fid].abs() > 0.5_f64.to_radians());
+        if any_nonzero {
+            Some(end_raw)
+        } else {
+            let mut def = vec![0.0_f64; n_faces];
+            for fid in 0..n_faces {
+                if parent_face[fid].is_some() {
+                    let sign = if eff_opts.negative_faces.contains(&fid) {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let mut deg = 90.0_f64;
+                    if let Some(&(_, cap)) = eff_opts.max_caps_deg.iter().find(|&&(id, _)| id == fid) {
+                        deg = deg.min(cap.abs().clamp(0.0, 180.0));
+                    }
+                    def[fid] = (sign * deg).to_radians();
+                }
+            }
+            Some(def)
+        }
+    };
+    let max_bfs_depth = bfs_depth.iter().copied().max().unwrap_or(1).max(1);
+
+    // Helper: evaluate joint angles + Root_Apoyo re-grounding transform at any `progress`
+    let eval_pose = |progress: f64| -> (Vec<f64>, [f32; 3], [f32; 4]) {
+        let angles = if let Some(ref targets) = synth_target_angles {
+            let u = if max_progress > 1e-6 {
+                (progress / max_progress).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut out = vec![0.0_f64; n_faces];
+            for fid in 0..n_faces {
+                if parent_face[fid].is_some() {
+                    let d = bfs_depth[fid].max(1);
+                    let local_u = if max_bfs_depth <= 1 {
+                        u
+                    } else {
+                        let t0 = ((d - 1) as f64 / (max_bfs_depth as f64)) * 0.55;
+                        let t1 = (t0 + 0.45).min(1.0);
+                        ((u - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0)
+                    };
+                    let smooth = local_u * local_u * (3.0 - 2.0 * local_u);
+                    out[fid] = targets[fid] * smooth;
+                }
+            }
+            out
+        } else {
+            eval_raw_angles(progress)
+        };
         let mut xfs = vec![Transform3D::IDENTITY; n_faces];
         for &fid in &bfs_order {
             if let Some(p) = parent_face[fid] {
@@ -4021,5 +4097,77 @@ mod tests {
                 "With 0° keyframe on BASE while Apoyo=wall, NO phantom fold may occur at prog={prog}, got {angles:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_frozen_pose_export_still_animates_glb() {
+        let mut doc = Document::new();
+        // Base 100x80 + 1 wall 100x50
+        doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0), StrokeKind::Fold, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 0.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 80.0), Vec2::new(0.0, 130.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(0.0, 130.0), Vec2::new(100.0, 130.0), StrokeKind::Cut, None, None);
+        doc.add_segment(Vec2::new(100.0, 130.0), Vec2::new(100.0, 80.0), StrokeKind::Cut, None, None);
+
+        let graph = build_planar_graph(&doc, Some(Vec2::new(50.0, 40.0)));
+        let wall_id = graph.face_at_point(Vec2::new(50.0, 105.0)).unwrap();
+
+        // Simulate frozen static pose: single keyframe at 90° + frozen base_angles_rad
+        let kf_static = [FoldKeyframe { t: 0.0, angle_deg: 90.0 }];
+        let kf_tracks = [FoldKeyframeTrack { face_id: wall_id, keyframes: &kf_static }];
+        let frozen_base = [(wall_id, std::f64::consts::FRAC_PI_2)];
+        let glb = export_animated_glb(
+            &graph,
+            3.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                root_face_id: graph.base_face_id,
+                base_angles_rad: &frozen_base,
+                keyframe_tracks: &kf_tracks,
+                ..Default::default()
+            },
+            2.0,
+            None,
+        );
+        // Parse GLB JSON + BIN and verify the Panel rotation channel actually animates (first != middle)!
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let bin_start = 20 + json_len + 8;
+        let bin = &glb[bin_start..];
+        let anims = json["animations"].as_array().unwrap();
+        assert_eq!(anims.len(), 2);
+        let clip0 = &anims[0];
+        let mut found_moving_panel = false;
+        for ch in clip0["channels"].as_array().unwrap() {
+            if ch["target"]["path"] == "rotation" && ch["target"]["node"].as_u64().unwrap() >= 2 {
+                let s_idx = ch["sampler"].as_u64().unwrap() as usize;
+                let acc_idx = clip0["samplers"][s_idx]["output"].as_u64().unwrap() as usize;
+                let acc = &json["accessors"][acc_idx];
+                let bv = &json["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+                let off = bv["byteOffset"].as_u64().unwrap() as usize;
+                let count = acc["count"].as_u64().unwrap() as usize;
+                let read_q = |idx: usize| -> [f32; 4] {
+                    let p = off + idx * 16;
+                    [
+                        f32::from_le_bytes(bin[p..p + 4].try_into().unwrap()),
+                        f32::from_le_bytes(bin[p + 4..p + 8].try_into().unwrap()),
+                        f32::from_le_bytes(bin[p + 8..p + 12].try_into().unwrap()),
+                        f32::from_le_bytes(bin[p + 12..p + 16].try_into().unwrap()),
+                    ]
+                };
+                let q_start = read_q(0);
+                let q_end = read_q(count - 1);
+                let diff: f32 = (0..4).map(|k| (q_start[k] - q_end[k]).abs()).sum();
+                if diff > 0.2 {
+                    found_moving_panel = true;
+                }
+            }
+        }
+        assert!(
+            found_moving_panel,
+            "Frozen static pose must still synthesize a real 0°->90° animation in exported GLB!"
+        );
     }
 }

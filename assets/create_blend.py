@@ -39,6 +39,9 @@ if troquel.data.shape_keys is not None:
 
 troquel.name = 'Troquel_Malla_Unica'
 rig.name = 'Esqueleto_Plegado'
+# Clean, unobtrusive stick display so bone pyramids do not obscure the folded box in the viewport
+rig.data.display_type = 'STICK'
+rig.show_in_front = False
 
 # Enable Dual Quaternion skinning (Preserve Volume) on the Armature modifier so welded 50/50 fold
 # hinges bend into smooth, continuous, unbroken cardboard corners without pinching or tearing!
@@ -46,14 +49,19 @@ for mod in troquel.modifiers:
     if mod.type == 'ARMATURE':
         mod.use_deform_preserve_volume = True
 
+for act in bpy.data.actions:
+    act.use_fake_user = True
+
 cycle = next((a for a in bpy.data.actions if a.name.startswith('02_')), None)
 if cycle is None and bpy.data.actions:
     cycle = bpy.data.actions[0]
 if cycle is not None:
     if rig.animation_data is None:
         rig.animation_data_create()
-    for track in rig.animation_data.nla_tracks:
-        track.mute = True
+    # Remove glTF-created NLA tracks so the active Action plays directly and keyframes show on the Timeline
+    while len(rig.animation_data.nla_tracks) > 0:
+        rig.animation_data.nla_tracks.remove(rig.animation_data.nla_tracks[0])
+    rig.animation_data.use_nla = False
     rig.animation_data.action = cycle
     # Blender 4.4 / 5.x (including 5.3+) slotted actions support
     if hasattr(rig.animation_data, 'action_slot') and getattr(cycle, 'slots', None):
@@ -207,8 +215,13 @@ scene.render.resolution_x = 1600
 scene.render.resolution_y = 1200
 scene.render.resolution_percentage = 100
 
-# Leave timeline at frame 120 (final folded position) so Blender opens on the assembled box!
+# Leave timeline at frame 120 (final folded position) and select the Armature so keyframes
+# are immediately visible on the Timeline and Spacebar plays the full animation!
+bpy.ops.object.select_all(action='DESELECT')
+rig.select_set(True)
+bpy.context.view_layer.objects.active = rig
 scene.frame_set(120)
+bpy.context.view_layer.update()
 for screen in bpy.data.screens:
     for area in screen.areas:
         if area.type == 'VIEW_3D':

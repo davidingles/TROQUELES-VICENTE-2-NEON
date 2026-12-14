@@ -730,8 +730,13 @@ scene = bpy.context.scene
 troquel = bpy.data.objects['Troquel_Malla_Unica']
 rig = bpy.data.objects['Esqueleto_Plegado']
 
-# 1. No glTF_not_exported leftovers
+# 1. No glTF_not_exported leftovers, clean STICK rig, no NLA clutter, rig selected for Timeline keyframes
 assert not any('glTF_not_exported' in c.name for c in bpy.data.collections), 'glTF_not_exported leaked!'
+assert rig.data.display_type == 'STICK', f'Expected STICK bone display, got {rig.data.display_type}'
+assert rig.animation_data is not None and rig.animation_data.action is not None, 'Missing active Action on rig!'
+assert len(rig.animation_data.nla_tracks) == 0, f'Expected 0 NLA tracks, got {len(rig.animation_data.nla_tracks)}'
+assert not rig.animation_data.use_nla, 'use_nla must be False so active Action drives Timeline directly!'
+assert bpy.context.view_layer.objects.active == rig, 'Esqueleto_Plegado must be active so Timeline displays keyframes!'
 
 # 2. Armature modifier with Dual Quaternion Preserve Volume enabled
 arm_mods = [m for m in troquel.modifiers if m.type == 'ARMATURE']
