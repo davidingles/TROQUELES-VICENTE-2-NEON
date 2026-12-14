@@ -10709,6 +10709,7 @@ public class MapiHelper {{\n\
             light_studio: self.light_canvas,
             light_intensity: self.studio_3d.light_intensity,
             light_sharpness: self.studio_3d.light_sharpness,
+            shadow_softness: self.studio_3d.shadow_softness,
             artwork: art_ref,
             hovered_face_id: None,
             active_face_id: None,

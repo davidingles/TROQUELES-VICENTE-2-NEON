@@ -27,7 +27,7 @@ struct PhotoVertex {
     flags: u32,
 }
 
-/// GPU scene uniform buffer (256 bytes, strictly 16-byte aligned for WGSL).
+/// GPU scene uniform buffer (272 bytes, strictly 16-byte aligned for WGSL).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct SceneUniforms {
@@ -40,6 +40,7 @@ struct SceneUniforms {
     rim_dir: [f32; 4],      // xyz = unit dir to rim light, w = intensity
     params0: [f32; 4],      // x = material_mode, y = has_artwork, z = art_multiply, w = art_opacity
     params1: [f32; 4],      // x = is_double_wall, y = light_studio, z = light_sharpness (0..1), w = exposure
+    params2: [f32; 4],      // x = shadow_softness (0=hard/small light, 1=soft/large light)
     highlight: [i32; 4],    // x = hovered_face_id, y = active_face_id, z = is_export, w = 0
 }
 
@@ -70,6 +71,7 @@ pub struct PhotoRenderParams<'a> {
     pub light_studio: bool,
     pub light_intensity: f32,
     pub light_sharpness: f32,
+    pub shadow_softness: f32,
     pub artwork: Option<PhotoArtworkRef<'a>>,
     pub hovered_face_id: Option<usize>,
     pub active_face_id: Option<usize>,
@@ -840,6 +842,7 @@ impl PhotoRenderer3D {
                 sharpness,
                 1.04 * intensity.powf(0.28),
             ],
+            params2: [params.shadow_softness.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
             highlight: [
                 if params.is_export {
                     -1
@@ -1041,6 +1044,7 @@ impl PhotoRenderer3D {
             light_studio: params.light_studio,
             light_intensity: params.light_intensity,
             light_sharpness: params.light_sharpness,
+            shadow_softness: params.shadow_softness,
             artwork: params.artwork.as_ref().map(|a| PhotoArtworkRef {
                 pixels: a.pixels,
                 width: a.width,
@@ -1511,6 +1515,7 @@ fn hash_live_state(params: &PhotoRenderParams<'_>, w: u32, h: u32) -> u64 {
     params.light_studio.hash(&mut hasher);
     params.light_intensity.to_bits().hash(&mut hasher);
     params.light_sharpness.to_bits().hash(&mut hasher);
+    params.shadow_softness.to_bits().hash(&mut hasher);
     params.hovered_face_id.hash(&mut hasher);
     params.active_face_id.hash(&mut hasher);
     if let Some(a) = &params.artwork {
@@ -1639,7 +1644,8 @@ struct Uniforms {
     fill_dir: vec4<f32>,     // xyz = dir to fill light, w = intensity
     rim_dir: vec4<f32>,      // xyz = dir to rim light, w = intensity
     params0: vec4<f32>,      // x = mat_mode, y = has_artwork, z = art_multiply, w = art_opacity
-    params1: vec4<f32>,      // x = is_double_wall, y = light_studio, z = flute_pitch_mm, w = exposure
+    params1: vec4<f32>,      // x = is_double_wall, y = light_studio, z = light_sharpness, w = exposure
+    params2: vec4<f32>,      // x = shadow_softness (0 = hard small light, 1 = soft huge softbox)
     highlight: vec4<i32>,    // x = hovered_face, y = active_face, z = is_export, w = 0
 };
 
@@ -2033,8 +2039,9 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     // Apply per-pixel micro-fiber & flute washboarding bump normal!
     let n_bumped = perturb_normal_from_height(n, in.world_pos, micro_height, bump_strength);
 
-    // 16-tap PCF Soft Shadow from Key Softbox (penumbra width controlled by light_sharpness!)
-    let box_shadow_r = mix(5.2, 0.85, light_sharpness);
+    // 16-tap PCF Soft Shadow from Key Softbox (penumbra width controlled by shadow_softness / light size!)
+    let shadow_softness = clamp(u.params2.x, 0.0, 1.0);
+    let box_shadow_r = mix(0.45, 10.5, shadow_softness * shadow_softness * 0.65 + shadow_softness * 0.35);
     let shadow = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, box_shadow_r);
     // Diffuse light has softer shadow depth; crisp spotlight has deeper shadow contrast
     let shadow_floor_vis = mix(0.32, 0.08, light_sharpness);
@@ -2095,10 +2102,12 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
 fn fs_floor(in: VertexOut) -> @location(0) vec4<f32> {
     let n = vec3<f32>(0.0, 0.0, 1.0);
     let light_sharpness = clamp(u.params1.z, 0.0, 1.0);
-    // Dual-penumbra soft studio floor shadow dynamically tuned by light_sharpness (0=diffuse, 1=crisp)
-    let r_wide  = mix(9.5, 1.6, light_sharpness);
-    let r_mid   = mix(4.2, 0.85, light_sharpness);
-    let r_tight = mix(1.8, 0.35, light_sharpness);
+    let shadow_softness = clamp(u.params2.x, 0.0, 1.0);
+    let soft_curve = shadow_softness * shadow_softness * 0.6 + shadow_softness * 0.4;
+    // Dual-penumbra studio floor shadow: light source size (0 = hard point shadow, 1 = huge softbox penumbra)
+    let r_wide  = mix(0.65, 19.0, soft_curve);
+    let r_mid   = mix(0.35, 9.0, soft_curve);
+    let r_tight = mix(0.15, 3.2, soft_curve);
     let shadow_wide  = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, r_wide);
     let shadow_mid   = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, r_mid);
     let shadow_tight = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, r_tight);
@@ -2110,13 +2119,13 @@ fn fs_floor(in: VertexOut) -> @location(0) vec4<f32> {
     let radial_fade = 1.0 - smoothstep(rad * 1.6, rad * 5.0, d_xy);
 
     // Soft ambient studio occlusion pool right under the object's footprint
-    let under_pool = (1.0 - smoothstep(rad * 0.25, rad * 1.25, d_xy)) * mix(0.28, 0.15, light_sharpness);
+    let under_pool = (1.0 - smoothstep(rad * 0.25, rad * 1.25, d_xy)) * mix(0.10, 0.30, shadow_softness);
 
     let light_studio = u.params1.y;
-    let max_opacity = mix(0.76, 0.48, light_studio) * mix(0.78, 1.15, light_sharpness);
+    let max_opacity = mix(0.76, 0.50, light_studio) * mix(0.84, 1.16, light_sharpness) * mix(1.12, 0.78, shadow_softness);
     // Fade studio floor out cleanly when orbiting below the table to inspect the box underside
     let cam_above = smoothstep(0.0, 10.0, u.cam_pos.z - u.model_center.w);
-    let alpha = clamp((shadow_factor * max_opacity + under_pool * max_opacity * 0.60) * radial_fade * cam_above, 0.0, 0.85);
+    let alpha = clamp((shadow_factor * max_opacity + under_pool * max_opacity * 0.55) * radial_fade * cam_above, 0.0, 0.86);
 
     // Cool-neutral studio shadow tint (slate-blue in light studio, deep obsidian in dark studio)
     let shadow_col = mix(vec3<f32>(0.002, 0.004, 0.008), vec3<f32>(0.035, 0.048, 0.072), light_studio);
@@ -2201,6 +2210,7 @@ mod tests {
                 light_studio,
                 light_intensity: 1.0,
                 light_sharpness: 0.5,
+                shadow_softness: 0.45,
                 artwork: None,
                 hovered_face_id: None,
                 active_face_id: None,

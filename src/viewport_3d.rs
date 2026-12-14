@@ -10,6 +10,7 @@ pub struct StudioControls3D {
     pub crease_width_scale: f64,
     pub light_intensity: f32,
     pub light_sharpness: f32,
+    pub shadow_softness: f32,
     pub panel_open: bool,
 }
 
@@ -20,6 +21,7 @@ impl Default for StudioControls3D {
             crease_width_scale: 1.25,
             light_intensity: 1.0,
             light_sharpness: 0.50,
+            shadow_softness: 0.45,
             panel_open: false,
         }
     }
@@ -1291,19 +1293,21 @@ pub fn show_3d_viewport(
         Pos2::new(rect.max.x - 4.0, rect.min.y + 144.0),
     );
     // Compute top-left on-canvas Studio / Hendido controls rect & guard it from camera orbit/pick
-    let show_studio_overlay = rect.width() >= 250.0 && rect.height() >= 165.0;
-    let studio_w = if rect.width() < 370.0 { 178.0_f32 } else { 206.0_f32 };
-    let studio_h = if studio.panel_open { 132.0_f32 } else { 24.0_f32 };
+    let show_studio_overlay = rect.width() >= 250.0 && rect.height() >= 220.0;
+    let compact_studio = rect.width() < 460.0;
+    let studio_w = if compact_studio { 236.0_f32 } else { 324.0_f32 };
+    let studio_h = if studio.panel_open { 206.0_f32 } else { 32.0_f32 };
     let studio_panel_rect = Rect::from_min_size(
-        Pos2::new(rect.min.x + 10.0, rect.min.y + 46.0),
-        egui::vec2(studio_w.min((rect.width() - 144.0).max(110.0)), studio_h),
+        Pos2::new(rect.min.x + 12.0, rect.min.y + 48.0),
+        egui::vec2(studio_w.min((rect.width() - 148.0).max(160.0)), studio_h),
     );
     let over_studio_panel = show_studio_overlay
         && hover_pos_now.map_or(false, |p| studio_panel_rect.expand(4.0).contains(p));
-    let any_widget_dragging = ui.ctx().dragged_id().is_some();
+    // Only block orbit when a DIFFERENT widget (e.g. a slider) is being dragged, NOT the canvas itself!
+    let other_widget_dragging = ui.ctx().dragged_id().is_some_and(|id| id != response.id);
     let over_corner_gizmo = hover_pos_now.map_or(false, |p| gizmo_guard_rect.contains(p))
         || over_studio_panel
-        || any_widget_dragging;
+        || other_widget_dragging;
 
     painter.rect_filled(
         rect,
@@ -1474,6 +1478,7 @@ pub fn show_3d_viewport(
                 light_studio: light_canvas,
                 light_intensity: studio.light_intensity,
                 light_sharpness: studio.light_sharpness,
+                shadow_softness: studio.shadow_softness,
                 artwork: pctx.artwork.as_ref().map(|a| PhotoArtworkRef {
                     pixels: a.pixels,
                     width: a.width,
@@ -1650,6 +1655,7 @@ pub fn show_3d_viewport(
                 light_studio: light_canvas,
                 light_intensity: studio.light_intensity,
                 light_sharpness: studio.light_sharpness,
+                shadow_softness: studio.shadow_softness,
                 artwork: pctx.artwork.as_ref().map(|a| PhotoArtworkRef {
                     pixels: a.pixels,
                     width: a.width,
@@ -2059,37 +2065,39 @@ pub fn show_3d_viewport(
             Color32::from_rgb(0x94, 0xa3, 0xb8)
         };
 
-        painter.rect_filled(studio_panel_rect, 7.0, panel_bg);
+        painter.rect_filled(studio_panel_rect, 9.0, panel_bg);
         painter.rect_stroke(
             studio_panel_rect,
-            7.0,
-            Stroke::new(1.0_f32, panel_border),
+            9.0,
+            Stroke::new(1.2_f32, panel_border),
             egui::StrokeKind::Inside,
         );
 
-        let inner_rect = studio_panel_rect.shrink2(egui::vec2(8.0, 4.0));
+        let inner_rect = studio_panel_rect.shrink2(egui::vec2(12.0, 7.0));
         let mut s_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("canvas_3d_studio_controls")
                 .max_rect(inner_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        s_ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+        s_ui.spacing_mut().item_spacing = egui::vec2(6.0, 7.0);
+        s_ui.spacing_mut().interact_size.y = 24.0;
+        s_ui.spacing_mut().slider_rail_height = 6.0;
         s_ui.visuals_mut().override_text_color = Some(txt_main);
 
         s_ui.horizontal(|ui| {
             let arrow = if studio.panel_open { "v" } else { ">" };
             let hdr = ui.add(
                 egui::Button::new(
-                    RichText::new(format!("{arrow} Hendido y Luz"))
-                        .size(11.5)
+                    RichText::new(format!("{arrow}  Hendido y Luz"))
+                        .size(14.0)
                         .strong()
                         .color(txt_main),
                 )
                 .frame(false),
             );
             if hdr
-                .on_hover_text("Mostrar u ocultar controles de hendido y luz en el lienzo 3D")
+                .on_hover_text("Mostrar u ocultar controles de hendido, luz y sombra en el lienzo 3D")
                 .clicked()
             {
                 studio.panel_open = !studio.panel_open;
@@ -2097,11 +2105,11 @@ pub fn show_3d_viewport(
             if studio.panel_open {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let rst = ui.add(
-                        egui::Button::new(RichText::new("Reset").size(10.0).color(txt_sub))
+                        egui::Button::new(RichText::new("Restaurar").size(12.0).color(txt_sub))
                             .frame(false),
                     );
                     if rst
-                        .on_hover_text("Restaurar profundidad, ancho de hendido e iluminación por defecto")
+                        .on_hover_text("Restaurar hendido, iluminación y sombra por defecto")
                         .clicked()
                     {
                         let open = studio.panel_open;
@@ -2117,16 +2125,19 @@ pub fn show_3d_viewport(
         });
 
         if studio.panel_open {
-            let lbl_w = 62.0_f32;
-            let val_w = 34.0_f32;
-            let sl_w = (inner_rect.width() - lbl_w - val_w - 8.0).max(46.0);
+            let lbl_w = if compact_studio { 86.0_f32 } else { 108.0_f32 };
+            let val_w = 46.0_f32;
+            let row_h = 25.0_f32;
+            let lbl_sz = if compact_studio { 12.0_f32 } else { 13.5_f32 };
+            let val_sz = if compact_studio { 12.0_f32 } else { 13.0_f32 };
+            let sl_w = (inner_rect.width() - lbl_w - val_w - 14.0).max(60.0);
             s_ui.spacing_mut().slider_width = sl_w;
 
             // 1. Profundidad del hendido
             s_ui.horizontal(|ui| {
                 ui.add_sized(
-                    egui::vec2(lbl_w, 18.0),
-                    egui::Label::new(RichText::new("Prof. hend.").size(10.8).color(txt_sub)),
+                    egui::vec2(lbl_w, row_h),
+                    egui::Label::new(RichText::new("Prof. hendido").size(lbl_sz).color(txt_sub)),
                 );
                 let mut depth_pct = (studio.crease_depth * 100.0).clamp(0.0, 92.0);
                 let r = ui
@@ -2138,16 +2149,16 @@ pub fn show_3d_viewport(
                     ui.ctx().request_repaint();
                 }
                 ui.add_sized(
-                    egui::vec2(val_w, 18.0),
-                    egui::Label::new(RichText::new(format!("{:.0}%", depth_pct)).size(10.5).color(txt_main)),
+                    egui::vec2(val_w, row_h),
+                    egui::Label::new(RichText::new(format!("{:.0}%", depth_pct)).size(val_sz).strong().color(txt_main)),
                 );
             });
 
             // 2. Ancho del hendido
             s_ui.horizontal(|ui| {
                 ui.add_sized(
-                    egui::vec2(lbl_w, 18.0),
-                    egui::Label::new(RichText::new("Ancho hend.").size(10.8).color(txt_sub)),
+                    egui::vec2(lbl_w, row_h),
+                    egui::Label::new(RichText::new("Ancho hendido").size(lbl_sz).color(txt_sub)),
                 );
                 let mut w_scale = studio.crease_width_scale.clamp(0.25, 3.0);
                 let r = ui
@@ -2159,16 +2170,16 @@ pub fn show_3d_viewport(
                     ui.ctx().request_repaint();
                 }
                 ui.add_sized(
-                    egui::vec2(val_w, 18.0),
-                    egui::Label::new(RichText::new(format!("{:.1}x", w_scale)).size(10.5).color(txt_main)),
+                    egui::vec2(val_w, row_h),
+                    egui::Label::new(RichText::new(format!("{:.1}x", w_scale)).size(val_sz).strong().color(txt_main)),
                 );
             });
 
             // 3. Fuerza / Intensidad de la luz de estudio
             s_ui.horizontal(|ui| {
                 ui.add_sized(
-                    egui::vec2(lbl_w, 18.0),
-                    egui::Label::new(RichText::new("Luz fuerza").size(10.8).color(txt_sub)),
+                    egui::vec2(lbl_w, row_h),
+                    egui::Label::new(RichText::new("Luz intensidad").size(lbl_sz).color(txt_sub)),
                 );
                 let mut int_pct = (studio.light_intensity * 100.0).clamp(40.0, 200.0);
                 let r = ui
@@ -2179,28 +2190,48 @@ pub fn show_3d_viewport(
                     ui.ctx().request_repaint();
                 }
                 ui.add_sized(
-                    egui::vec2(val_w, 18.0),
-                    egui::Label::new(RichText::new(format!("{:.0}%", int_pct)).size(10.5).color(txt_main)),
+                    egui::vec2(val_w, row_h),
+                    egui::Label::new(RichText::new(format!("{:.0}%", int_pct)).size(val_sz).strong().color(txt_main)),
                 );
             });
 
-            // 4. Nitidez / Difusión de la luz y sombras
+            // 4. Contraste / Nitidez de la iluminación
             s_ui.horizontal(|ui| {
                 ui.add_sized(
-                    egui::vec2(lbl_w, 18.0),
-                    egui::Label::new(RichText::new("Luz nitidez").size(10.8).color(txt_sub)),
+                    egui::vec2(lbl_w, row_h),
+                    egui::Label::new(RichText::new("Luz contraste").size(lbl_sz).color(txt_sub)),
                 );
                 let mut sharp_pct = (studio.light_sharpness * 100.0).clamp(0.0, 100.0);
                 let r = ui
                     .add(egui::Slider::new(&mut sharp_pct, 0.0..=100.0).show_value(false))
-                    .on_hover_text("0% = luz muy difusa y sombras suaves · 100% = luz directa nítida y sombras marcadas");
+                    .on_hover_text("0% = iluminación envolvente difusa · 100% = luz direccional fuerte con alto contraste");
                 if r.changed() {
                     studio.light_sharpness = (sharp_pct / 100.0).clamp(0.0, 1.0);
                     ui.ctx().request_repaint();
                 }
                 ui.add_sized(
-                    egui::vec2(val_w, 18.0),
-                    egui::Label::new(RichText::new(format!("{:.0}%", sharp_pct)).size(10.5).color(txt_main)),
+                    egui::vec2(val_w, row_h),
+                    egui::Label::new(RichText::new(format!("{:.0}%", sharp_pct)).size(val_sz).strong().color(txt_main)),
+                );
+            });
+
+            // 5. Dureza / Suavidad de la sombra (tamaño del foco de luz)
+            s_ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(lbl_w, row_h),
+                    egui::Label::new(RichText::new("Sombra blanda").size(lbl_sz).color(txt_sub)),
+                );
+                let mut soft_pct = (studio.shadow_softness * 100.0).clamp(0.0, 100.0);
+                let r = ui
+                    .add(egui::Slider::new(&mut soft_pct, 0.0..=100.0).show_value(false))
+                    .on_hover_text("Tamaño del foco: 0% = sombra dura y muy definida · 100% = foco grande con sombra muy blanda y difusa");
+                if r.changed() {
+                    studio.shadow_softness = (soft_pct / 100.0).clamp(0.0, 1.0);
+                    ui.ctx().request_repaint();
+                }
+                ui.add_sized(
+                    egui::vec2(val_w, row_h),
+                    egui::Label::new(RichText::new(format!("{:.0}%", soft_pct)).size(val_sz).strong().color(txt_main)),
                 );
             });
         }
@@ -3418,5 +3449,46 @@ mod tests {
                 "Camera target must move closer to the pointed 3D zone (ortho={ortho})"
             );
         }
+    }
+
+    #[test]
+    fn left_drag_orbits_3d_camera_with_studio_panel_open() {
+        let ctx = egui::Context::default();
+        let mut cam = Camera3D::default();
+        let start_yaw = cam.yaw;
+        let start_pitch = cam.pitch;
+        let mut studio = StudioControls3D { panel_open: true, ..Default::default() };
+        let mut photo_on = false;
+        let mut total = 100;
+        let mut progress = 0.0;
+        let mut run_frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let _ = show_3d_viewport(
+                        ui, &mut cam, &FoldedMesh3D::default(), &mut progress,
+                        &mut false, &mut 1.0, &mut false, &mut total, 2.0, &[],
+                        None, &[], false, false, false, false, &mut photo_on, &mut studio,
+                        None, None, None, None, None,
+                    );
+                });
+            });
+        };
+        let p0 = Pos2::new(560.0, 360.0);
+        let p1 = Pos2::new(640.0, 410.0);
+        run_frame(vec![egui::Event::PointerMoved(p0)]);
+        run_frame(vec![egui::Event::PointerButton {
+            pos: p0, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+        }]);
+        run_frame(vec![egui::Event::PointerMoved(p1)]);
+        run_frame(vec![egui::Event::PointerButton {
+            pos: p1, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!((cam.yaw - start_yaw).abs() > 0.1, "Left drag must orbit yaw (was {start_yaw}, now {})", cam.yaw);
+        assert!((cam.pitch - start_pitch).abs() > 0.1, "Left drag must orbit pitch (was {start_pitch}, now {})", cam.pitch);
     }
 }
