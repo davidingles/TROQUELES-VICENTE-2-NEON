@@ -457,3 +457,147 @@ fn set_final_keyframe_stretches_numbered_and_track_animations_to_full_duration()
     assert!((deg_at(&app, 2.0, flaps[0]) - 90.0).abs() < 0.5);
     assert!(deg_at(&app, 2.0, flaps[1]).abs() < 0.5);
 }
+
+#[test]
+fn select_vertex_move_snaps_magnetically_and_ctrl_places_freely() {
+    let mut app = CadApp::default();
+    app.doc.segments.clear();
+    let seg_a = app
+        .doc
+        .add_segment(Vec2::new(0.0, 0.0), Vec2::new(0.0, 50.0), StrokeKind::Cut, None, None)
+        .unwrap();
+    let _seg_b = app
+        .doc
+        .add_segment(Vec2::new(-20.0, 70.0), Vec2::new(0.0, 70.0), StrokeKind::Fold, None, None)
+        .unwrap();
+    app.cam.zoom = 2.0;
+    app.tool = Tool::Select;
+    app.selected.clear();
+    app.selected.insert(seg_a);
+
+    // 1. Click near top vertex (0, 50) of selected line -> picks up vertex without moving (0, 0)
+    app.handle_canvas_click(Vec2::new(0.5, 49.5), Vec2::new(0.0, 50.0), 5.0, false, false);
+    assert!(matches!(
+        app.draft,
+        Some(Draft::SelectVertexMove {
+            seg_id,
+            move_p1: false,
+            fixed_pt,
+            ..
+        }) if seg_id == seg_a && fixed_pt.dist(Vec2::new(0.0, 0.0)) < 1e-6
+    ));
+
+    // 2. Click in space near (5, 65) WITHOUT Ctrl -> magnets to nearest vertex (0, 70)
+    app.handle_canvas_click(Vec2::new(5.0, 65.0), Vec2::new(5.0, 65.0), 5.0, false, false);
+    assert!(app.draft.is_none());
+    let s = &app.doc.segments[app.doc.find_segment_index(seg_a).unwrap()];
+    assert!(s.p1.dist(Vec2::new(0.0, 0.0)) < 1e-6, "Fixed opposite vertex must not move");
+    assert!(
+        s.p2.dist(Vec2::new(0.0, 70.0)) < 1e-6,
+        "Moved vertex must magnet to nearest vertex (0, 70), got ({}, {})",
+        s.p2.x,
+        s.p2.y
+    );
+
+    // 3. Pick up vertex again at (0, 70) and place at (12.3, 66.7) WITH Ctrl -> stays exact, no magnet
+    app.handle_canvas_click(Vec2::new(0.2, 69.8), Vec2::new(0.0, 70.0), 5.0, false, false);
+    assert!(matches!(app.draft, Some(Draft::SelectVertexMove { .. })));
+    app.handle_canvas_click(Vec2::new(12.3, 66.7), Vec2::new(0.0, 70.0), 5.0, true, false);
+    assert!(app.draft.is_none());
+    let s = &app.doc.segments[app.doc.find_segment_index(seg_a).unwrap()];
+    assert!(s.p1.dist(Vec2::new(0.0, 0.0)) < 1e-6, "Fixed opposite vertex must remain fixed");
+    assert!(
+        s.p2.dist(Vec2::new(12.3, 66.7)) < 1e-6,
+        "With Ctrl, vertex must stay at exact click (12.3, 66.7), got ({}, {})",
+        s.p2.x,
+        s.p2.y
+    );
+}
+
+#[test]
+fn scale_s_shortcut_and_second_s_extends_and_shortens_along_trajectory() {
+    assert_eq!(Tool::Scale.shortcut_key(), Some("S"));
+    assert_eq!(Tool::Select.shortcut_key(), Some("V"));
+
+    let mut app = CadApp::default();
+    app.doc.segments.clear();
+    // 45-degree diagonal segment from (0,0) to (100,100)
+    let seg_a = app
+        .doc
+        .add_segment(Vec2::new(0.0, 0.0), Vec2::new(100.0, 100.0), StrokeKind::Cut, None, None)
+        .unwrap();
+    // Remote horizontal segment whose vertex (-10, 140) creates a horizontal Smart Guide at Y = 140
+    let _seg_guide = app
+        .doc
+        .add_segment(Vec2::new(-50.0, 140.0), Vec2::new(-10.0, 140.0), StrokeKind::Fold, None, None)
+        .unwrap();
+    // Crossing line at Y = 60 (intersects 45-degree trajectory at (60, 60))
+    let _seg_cross = app
+        .doc
+        .add_segment(Vec2::new(0.0, 60.0), Vec2::new(200.0, 60.0), StrokeKind::Fold, None, None)
+        .unwrap();
+    app.cam.zoom = 2.0;
+    app.set_tool(Tool::Scale);
+
+    // 1. S×2 near (90, 90) grabs p2 = (100, 100), fixing p1 = (0, 0)
+    assert!(app.start_scale_extend_at(Vec2::new(90.0, 90.0)));
+    assert!(matches!(
+        app.draft,
+        Some(Draft::ScaleExtendLine {
+            seg_id,
+            move_p1: false,
+            fixed_pt,
+            ..
+        }) if seg_id == seg_a && fixed_pt.dist(Vec2::new(0.0, 0.0)) < 1e-6
+    ));
+
+    // Stretch toward Y = 140 Smart Guide without Ctrl -> snaps to (140, 140) keeping 45° trajectory
+    let (preview_pt, preview_snap, preview_sg) = app.spatial.snap_along_trajectory(
+        &app.doc,
+        seg_a,
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 1.0).normalized().unwrap(),
+        Vec2::new(139.0, 139.2),
+        5.5,
+        false,
+    );
+    assert!(preview_pt.dist(Vec2::new(140.0, 140.0)) < 1e-5);
+    assert_eq!(preview_snap.kind, Some(SnapKind::SmartGuide));
+    assert!(preview_sg.h_guide.is_some());
+
+    app.handle_canvas_click(Vec2::new(139.0, 139.2), Vec2::new(139.0, 139.2), 5.0, false, false);
+    assert!(app.draft.is_none());
+    let s = &app.doc.segments[app.doc.find_segment_index(seg_a).unwrap()];
+    assert!(s.p1.dist(Vec2::new(0.0, 0.0)) < 1e-6);
+    assert!(
+        s.p2.dist(Vec2::new(140.0, 140.0)) < 1e-5,
+        "Expected Smart Guide stretch to (140, 140), got ({}, {})",
+        s.p2.x,
+        s.p2.y
+    );
+
+    // 2. S×2 again and shorten to crossing line at Y = 60 -> snaps to (60, 60) along trajectory
+    assert!(app.start_scale_extend_at(Vec2::new(135.0, 135.0)));
+    app.handle_canvas_click(Vec2::new(61.0, 60.5), Vec2::new(61.0, 60.5), 5.0, false, false);
+    let s = &app.doc.segments[app.doc.find_segment_index(seg_a).unwrap()];
+    assert!(s.p1.dist(Vec2::new(0.0, 0.0)) < 1e-6);
+    assert!(
+        s.p2.dist(Vec2::new(60.0, 60.0)) < 1e-5,
+        "Expected shorten to crossing line (60, 60), got ({}, {})",
+        s.p2.x,
+        s.p2.y
+    );
+
+    // 3. S×2 again and click near Smart Guide Y = 140 WITH Ctrl -> ignores Smart Guide & snaps freely along trajectory
+    assert!(app.start_scale_extend_at(Vec2::new(58.0, 58.0)));
+    app.handle_canvas_click(Vec2::new(138.0, 140.0), Vec2::new(140.0, 140.0), 5.0, true, false);
+    let s = &app.doc.segments[app.doc.find_segment_index(seg_a).unwrap()];
+    assert!(s.p1.dist(Vec2::new(0.0, 0.0)) < 1e-6);
+    // Projection of (138, 140) onto y = x is (139, 139)
+    assert!(
+        s.p2.dist(Vec2::new(139.0, 139.0)) < 1e-5,
+        "With Ctrl, must ignore Smart Guide and stay at raw trajectory projection (139, 139), got ({}, {})",
+        s.p2.x,
+        s.p2.y
+    );
+}

@@ -323,7 +323,7 @@ impl Tool {
 
     pub fn shortcut_key(self) -> Option<&'static str> {
         match self {
-            Tool::Select => Some("S"),
+            Tool::Select => Some("V"),
             Tool::Move => Some("G"),
             Tool::Dimension => Some("M"),
             Tool::Line => Some("L"),
@@ -337,6 +337,7 @@ impl Tool {
             Tool::SmartTrim => Some("T"),
             Tool::Intersect => Some("I"),
             Tool::Extend => Some("F"),
+            Tool::Scale => Some("S"),
             Tool::ErasePartial => Some("E"),
             _ => None,
         }
@@ -408,7 +409,7 @@ impl Tool {
 
     pub fn shortcut_hint(self) -> &'static str {
         match self {
-            Tool::Select => "Seleccionar (S)",
+            Tool::Select => "Seleccionar (V · clic en vértice de línea seleccionada para moverlo)",
             Tool::Move => "Mover (G)",
             Tool::Stretch => "Desplazar (Shift+M)",
             Tool::Dimension => "Acotar (M)",
@@ -432,7 +433,7 @@ impl Tool {
             Tool::Extend => "Ext./Contraer (F)",
             Tool::Chamfer => "Chaflán",
             Tool::Fillet => "Radio",
-            Tool::Scale => "Escalar",
+            Tool::Scale => "Escalar (S · S×2 sobre trazo: estirar/acortar en su trayectoria)",
             Tool::Erase => "Delete (borrar con un clic)",
             Tool::ErasePartial => "Borrado parcial (E)",
             Tool::Zoom => "Zoom",
@@ -621,6 +622,18 @@ pub enum Draft {
     ParallelRepeat(ParallelRepeatState),
     ClipboardPickRef { is_cut: bool },
     ClipboardPaste { quadrant: u8 },
+    SelectVertexMove {
+        seg_id: u64,
+        move_p1: bool,
+        fixed_pt: Vec2,
+    },
+    ScaleExtendLine {
+        seg_id: u64,
+        move_p1: bool,
+        fixed_pt: Vec2,
+        orig_end: Vec2,
+        dir: Vec2,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -957,6 +970,7 @@ pub struct CadApp {
     pub stamp_angle_deg: f64,
     pub smart_guides_enabled: bool,
     pub last_smart_guides: SmartGuidesResult,
+    pub suppress_select_release_click: bool,
     pub stroke_color_toggle_mode: bool,
     pub recent_files: Vec<PathBuf>,
     pub show_pdf_modal: bool,
@@ -1203,6 +1217,7 @@ impl Default for CadApp {
             stamp_angle_deg: 0.0,
             smart_guides_enabled: true,
             last_smart_guides: SmartGuidesResult::default(),
+            suppress_select_release_click: false,
             stroke_color_toggle_mode: false,
             recent_files: templates::load_recent_files(),
             show_pdf_modal: false,
@@ -1408,9 +1423,9 @@ impl CadApp {
 
     #[inline]
     fn smart_guides_active(&self) -> bool {
-        self.smart_guides_enabled
-            && self.tool.uses_smart_guides()
-            && !self.any_face_pick_active()
+        !self.any_face_pick_active()
+            && ((self.smart_guides_enabled && self.tool.uses_smart_guides())
+                || matches!(self.draft, Some(Draft::ScaleExtendLine { .. })))
     }
 
     #[inline]
@@ -2856,6 +2871,153 @@ impl CadApp {
         Some((new_len, signed_delta, target))
     }
 
+    /// Finds an endpoint (`p1` or `p2`) of any currently selected segment within `max_dist_mm`
+    /// of `world_pt`, returning `(seg_id, move_p1, end_pt, fixed_pt)`.
+    fn find_selected_segment_vertex_world(
+        &self,
+        world_pt: Vec2,
+        max_dist_mm: f64,
+    ) -> Option<(u64, bool, Vec2, Vec2)> {
+        let mut best: Option<(f64, u64, bool, Vec2, Vec2)> = None;
+        for seg in &self.doc.segments {
+            if !self.selected.contains(&seg.id) {
+                continue;
+            }
+            for (move_p1, end_pt, fixed_pt) in [(true, seg.p1, seg.p2), (false, seg.p2, seg.p1)] {
+                let d = world_pt.dist(end_pt);
+                if d <= max_dist_mm && best.map_or(true, |(bd, ..)| d < bd) {
+                    best = Some((d, seg.id, move_p1, end_pt, fixed_pt));
+                }
+            }
+        }
+        best.map(|(_, seg_id, move_p1, end_pt, fixed_pt)| (seg_id, move_p1, end_pt, fixed_pt))
+    }
+
+    /// Screen-space wrapper for `find_selected_segment_vertex_world`.
+    fn find_selected_segment_vertex(
+        &self,
+        canvas_rect: Rect,
+        screen_pos: Pos2,
+        max_px: f32,
+    ) -> Option<(u64, bool, Vec2, Vec2)> {
+        let mut best: Option<(f32, u64, bool, Vec2, Vec2)> = None;
+        for seg in &self.doc.segments {
+            if !self.selected.contains(&seg.id) {
+                continue;
+            }
+            for (move_p1, end_pt, fixed_pt) in [(true, seg.p1, seg.p2), (false, seg.p2, seg.p1)] {
+                let d = screen_pos.distance(self.cam.world_to_screen(canvas_rect, end_pt));
+                if d <= max_px && best.map_or(true, |(bd, ..)| d < bd) {
+                    best = Some((d, seg.id, move_p1, end_pt, fixed_pt));
+                }
+            }
+        }
+        best.map(|(_, seg_id, move_p1, end_pt, fixed_pt)| (seg_id, move_p1, end_pt, fixed_pt))
+    }
+
+    /// Computes destination for `Draft::SelectVertexMove`:
+    /// - Without Ctrl: magnetically snaps to the nearest reference vertex in the document
+    ///   (excluding the segment being edited and its fixed opposite endpoint).
+    /// - With Ctrl: exact raw cursor coordinate without any magnetic attraction.
+    fn compute_select_vertex_target(
+        &mut self,
+        seg_id: u64,
+        fixed_pt: Vec2,
+        raw: Vec2,
+        ctrl: bool,
+    ) -> (Vec2, Option<SnapKind>) {
+        if ctrl {
+            return (raw, None);
+        }
+        self.spatial
+            .nearest_reference_point_excluding(&self.doc, raw, Some(seg_id), Some(fixed_pt))
+            .map(|(pt, kind)| (pt, Some(kind)))
+            .unwrap_or((raw, None))
+    }
+
+    /// Starts `Draft::ScaleExtendLine` on the nearest segment to `pt`, stretching/shortening
+    /// from the endpoint closest to `pt` without altering the segment's trajectory.
+    fn start_scale_extend_at(&mut self, pt: Vec2) -> bool {
+        let Some(seg_id) = self.spatial.nearest_segment(&self.doc, pt, f64::INFINITY) else {
+            self.status = "Escalar (S×2): no hay ninguna línea en el lienzo para estirar o acortar.".into();
+            return false;
+        };
+        let Some(idx) = self.doc.find_segment_index(seg_id) else {
+            return false;
+        };
+        let seg = self.doc.segments[idx].clone();
+        let move_p1 = pt.dist(seg.p1) <= pt.dist(seg.p2);
+        let (orig_end, fixed_pt) = if move_p1 { (seg.p1, seg.p2) } else { (seg.p2, seg.p1) };
+        let Some(dir) = orig_end.sub(fixed_pt).normalized() else {
+            self.status = "Escalar (S×2): el vector seleccionado tiene longitud cero.".into();
+            return false;
+        };
+        self.selected.clear();
+        self.selected.insert(seg_id);
+        self.draft = Some(Draft::ScaleExtendLine {
+            seg_id,
+            move_p1,
+            fixed_pt,
+            orig_end,
+            dir,
+        });
+        self.status = "Escalar · Estirar/Acortar (S×2): mueve el ratón para alargar o reducir en su trayectoria · Clic: fijar (guía inteligente / línea / vértice · Ctrl+clic: libre · Esc: cancelar).".into();
+        true
+    }
+
+    /// Commits `Draft::ScaleExtendLine` at `world_raw` (with smart guides/vertex/line snap, or free when `ctrl` is held).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_scale_extend_at(
+        &mut self,
+        seg_id: u64,
+        move_p1: bool,
+        fixed_pt: Vec2,
+        orig_end: Vec2,
+        dir: Vec2,
+        world_raw: Vec2,
+        snap_tol: f64,
+        ctrl: bool,
+    ) {
+        let (target, snap_res, _) = self.spatial.snap_along_trajectory(
+            &self.doc,
+            seg_id,
+            fixed_pt,
+            dir,
+            world_raw,
+            snap_tol,
+            ctrl,
+        );
+        let orig_len = fixed_pt.dist(orig_end);
+        self.doc.push_undo();
+        match geometry::move_segment_endpoint(&mut self.doc, seg_id, move_p1, target) {
+            Ok(_) => {
+                let new_len = fixed_pt.dist(target);
+                let delta = new_len - orig_len;
+                self.draft = None;
+                self.last_smart_guides = SmartGuidesResult::default();
+                self.selected.clear();
+                self.selected.insert(seg_id);
+                let mode_tag = if ctrl {
+                    " [Ctrl: libre]"
+                } else {
+                    match snap_res.kind {
+                        Some(SnapKind::SmartGuide) => " [Guía inteligente]",
+                        Some(SnapKind::Intersection) => " [Intersección]",
+                        Some(SnapKind::Endpoint) => " [Vértice]",
+                        _ => "",
+                    }
+                };
+                self.status = format!(
+                    "Trazo ajustado en trayectoria{mode_tag}: {delta:+.1} mm (L = {new_len:.1} mm)."
+                );
+            }
+            Err(e) => {
+                self.doc.undo();
+                self.status = e;
+            }
+        }
+    }
+
     /// Computes tight bounding box of all currently selected segments (for `Tool::Transform`).
     fn selected_segments_bbox(&self) -> Option<(Vec2, Vec2)> {
         let mut min_x = f64::INFINITY;
@@ -3899,9 +4061,18 @@ impl CadApp {
             }
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::S)) {
+        if ctx.input(|i| i.key_pressed(Key::V)) {
             self.set_tool(Tool::Select);
-            self.status = "Seleccionar (S) activo.".into();
+            self.status = "Seleccionar (V) activo.".into();
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::S)) {
+            if self.tool != Tool::Scale {
+                self.set_tool(Tool::Scale);
+                self.status = "Escalar (S) activo · Acerca el puntero a una línea y pulsa S de nuevo para estirarla o acortarla en su trayectoria.".into();
+            } else {
+                self.start_scale_extend_at(self.last_world_mouse);
+            }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::L)) {
@@ -4260,6 +4431,39 @@ impl CadApp {
                         self.status = e;
                     }
                 }
+            }
+            Some(Draft::SelectVertexMove {
+                seg_id,
+                move_p1,
+                fixed_pt,
+                ..
+            }) => {
+                let (target, snap_kind) =
+                    self.compute_select_vertex_target(seg_id, fixed_pt, self.last_world_mouse, false);
+                self.doc.push_undo();
+                match geometry::move_segment_endpoint(&mut self.doc, seg_id, move_p1, target) {
+                    Ok(_) => {
+                        self.draft = None;
+                        self.selected.clear();
+                        self.selected.insert(seg_id);
+                        let tag = if snap_kind.is_some() { " [Imán vértice]" } else { "" };
+                        self.status = format!("Vértice movido{tag} (L = {:.1} mm).", fixed_pt.dist(target));
+                    }
+                    Err(e) => {
+                        self.doc.undo();
+                        self.status = e;
+                    }
+                }
+            }
+            Some(Draft::ScaleExtendLine {
+                seg_id,
+                move_p1,
+                fixed_pt,
+                orig_end,
+                dir,
+            }) => {
+                let snap_tol = 11.0 / self.cam.zoom.max(0.05);
+                self.commit_scale_extend_at(seg_id, move_p1, fixed_pt, orig_end, dir, self.last_world_mouse, snap_tol, false);
             }
             Some(Draft::Move {
                 single_id: Some(sid),
@@ -5142,6 +5346,57 @@ impl CadApp {
         }
         match self.tool {
             Tool::Select | Tool::Align | Tool::Doctor | Tool::Palletize | Tool::View3D | Tool::Texture => {
+                if self.tool == Tool::Select {
+                    if let Some(Draft::SelectVertexMove {
+                        seg_id,
+                        move_p1,
+                        fixed_pt,
+                        ..
+                    }) = self.draft.clone()
+                    {
+                        let (target, snap_kind) =
+                            self.compute_select_vertex_target(seg_id, fixed_pt, world_raw, ctrl);
+                        self.doc.push_undo();
+                        match geometry::move_segment_endpoint(&mut self.doc, seg_id, move_p1, target) {
+                            Ok(_) => {
+                                self.draft = None;
+                                self.suppress_select_release_click = true;
+                                self.selected.clear();
+                                self.selected.insert(seg_id);
+                                let mode_tag = if ctrl {
+                                    " [Ctrl: libre]"
+                                } else if snap_kind.is_some() {
+                                    " [Imán vértice]"
+                                } else {
+                                    ""
+                                };
+                                self.status = format!(
+                                    "Vértice movido{mode_tag} (L = {:.1} mm).",
+                                    fixed_pt.dist(target)
+                                );
+                            }
+                            Err(e) => {
+                                self.doc.undo();
+                                self.status = e;
+                            }
+                        }
+                        return;
+                    }
+                    if !ctrl && !shift && !self.selected.is_empty() {
+                        let vertex_tol = 12.0 / self.cam.zoom.max(0.05);
+                        if let Some((seg_id, move_p1, _, fixed_pt)) =
+                            self.find_selected_segment_vertex_world(world_raw, vertex_tol)
+                        {
+                            self.draft = Some(Draft::SelectVertexMove {
+                                seg_id,
+                                move_p1,
+                                fixed_pt,
+                            });
+                            self.status = "Vértice agarrado: clic para colocar (imán al vértice más cercano · Ctrl+clic: posición libre · Esc: cancelar).".into();
+                            return;
+                        }
+                    }
+                }
                 if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
                     if ctrl {
                         if self.selected.remove(&tid) {
@@ -6461,11 +6716,32 @@ impl CadApp {
                 }
             },
             Tool::Scale => {
-                let ids: Vec<u64> = self.selected.iter().copied().collect();
-                self.doc.push_undo();
-                match geometry::scale_segments(&mut self.doc, &ids, world_snap, self.scale_factor) {
-                    Ok(_) => self.status = format!("Escalado ×{:.2} aplicado.", self.scale_factor),
-                    Err(e) => { self.doc.undo(); self.status = e; }
+                if let Some(Draft::ScaleExtendLine {
+                    seg_id,
+                    move_p1,
+                    fixed_pt,
+                    orig_end,
+                    dir,
+                }) = self.draft.clone()
+                {
+                    let snap_tol = 11.0 / self.cam.zoom.max(0.05);
+                    self.commit_scale_extend_at(
+                        seg_id,
+                        move_p1,
+                        fixed_pt,
+                        orig_end,
+                        dir,
+                        world_raw,
+                        snap_tol,
+                        ctrl,
+                    );
+                } else {
+                    let ids: Vec<u64> = self.selected.iter().copied().collect();
+                    self.doc.push_undo();
+                    match geometry::scale_segments(&mut self.doc, &ids, world_snap, self.scale_factor) {
+                        Ok(_) => self.status = format!("Escalado ×{:.2} aplicado.", self.scale_factor),
+                        Err(e) => { self.doc.undo(); self.status = e; }
+                    }
                 }
             }
             Tool::Transform => {
@@ -7911,6 +8187,83 @@ impl CadApp {
                     }
                 }
             },
+            Draft::SelectVertexMove {
+                fixed_pt,
+                ..
+            } => {
+                let target = world_cur;
+                let f = self.cam.world_to_screen(canvas_rect, *fixed_pt);
+                let n = self.cam.world_to_screen(canvas_rect, target);
+                let col = if ctrl {
+                    Color32::from_rgb(0x38, 0xbd, 0xf8)
+                } else {
+                    Color32::from_rgb(0x00, 0xe5, 0x99)
+                };
+                draw_dashed_line(&p, f, n, Stroke::new(2.2_f32, col), 6.0, 4.0);
+                p.circle_filled(f, 4.0, Color32::WHITE);
+                p.circle_filled(n, 4.8, col);
+                let tag = if ctrl {
+                    " [Ctrl: libre]"
+                } else if self.last_snap.kind.is_some() {
+                    " [Imán vértice]"
+                } else {
+                    ""
+                };
+                p.text(
+                    n + EguiVec2::new(10.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("Mover vértice: L {:.1} mm{tag}", fixed_pt.dist(target)),
+                    FontId::proportional(12.0),
+                    col,
+                );
+            }
+            Draft::ScaleExtendLine {
+                fixed_pt,
+                orig_end,
+                dir,
+                ..
+            } => {
+                let target = world_cur;
+                let orig_len = fixed_pt.dist(*orig_end);
+                let new_len = fixed_pt.dist(target);
+                let dl = new_len - orig_len;
+                let f = self.cam.world_to_screen(canvas_rect, *fixed_pt);
+                let n = self.cam.world_to_screen(canvas_rect, target);
+                let ray_dir = EguiVec2::new(dir.x as f32, -(dir.y as f32));
+                let col = if ctrl {
+                    Color32::from_rgb(0x38, 0xbd, 0xf8)
+                } else {
+                    Tool::Scale.accent()
+                };
+                draw_dashed_line(
+                    &p,
+                    f - ray_dir * diag,
+                    f + ray_dir * diag,
+                    Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0xa3, 0xe6, 0x35, 95)),
+                    4.0,
+                    4.0,
+                );
+                draw_dashed_line(&p, f, n, Stroke::new(2.3_f32, col), 6.0, 4.0);
+                p.circle_filled(f, 4.0, Color32::WHITE);
+                p.circle_filled(n, 4.8, col);
+                let tag = if ctrl {
+                    " [Ctrl: libre]"
+                } else {
+                    match self.last_snap.kind {
+                        Some(SnapKind::SmartGuide) => " [Guía inteligente]",
+                        Some(SnapKind::Intersection) => " [Intersección]",
+                        Some(SnapKind::Endpoint) => " [Vértice]",
+                        _ => "",
+                    }
+                };
+                p.text(
+                    n + EguiVec2::new(10.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("Estirar (S×2): {dl:+.1} mm (L {new_len:.1} mm){tag}"),
+                    FontId::proportional(12.0),
+                    col,
+                );
+            }
             Draft::Marquee { start, current } => {
                 let a = self.cam.world_to_screen(canvas_rect, *start);
                 let b = self.cam.world_to_screen(canvas_rect, *current);
@@ -14937,7 +15290,8 @@ impl eframe::App for CadApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let hint = match self.tool {
-                        Tool::Select => "Clic: trazo · Shift: añadir a selección · Ctrl: deseleccionar trazo · Ctrl+A: todo · Ctrl+C/X/V: copiar/cortar/pegar · Tab: Azul/Rojo · D: borrar · Z: zoom · Q: encuadrar.",
+                        Tool::Select => "Seleccionar (V): clic en trazo · Clic en vértice de línea seleccionada: mover extremo (imán vértice · Ctrl: libre) · Shift: añadir · Ctrl: deseleccionar · Tab: Azul/Rojo · D: borrar.",
+                        Tool::Scale => "Escalar (S): clic para escalar por factor · S×2 cerca de una línea: estirar/acortar en su trayectoria (imán a guía inteligente / línea / vértice · Ctrl+clic: posición libre).",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
                         Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
@@ -17693,7 +18047,34 @@ impl eframe::App for CadApp {
                 if let Some(sp) = self.last_screen_mouse {
                     let raw = self.cam.screen_to_world(canvas_rect, sp);
                     self.last_world_mouse = raw;
-                    if matches!(self.draft, Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste { .. })) {
+                    if let Some(Draft::SelectVertexMove {
+                        seg_id,
+                        fixed_pt,
+                        ..
+                    }) = self.draft
+                    {
+                        let (pt, kind) = self.compute_select_vertex_target(seg_id, fixed_pt, raw, ctrl);
+                        self.last_snap = SnapResult { point: pt, kind };
+                        self.last_smart_guides = SmartGuidesResult::default();
+                    } else if let Some(Draft::ScaleExtendLine {
+                        seg_id,
+                        fixed_pt,
+                        dir,
+                        ..
+                    }) = self.draft
+                    {
+                        let (_, snap_res, sg) = self.spatial.snap_along_trajectory(
+                            &self.doc,
+                            seg_id,
+                            fixed_pt,
+                            dir,
+                            raw,
+                            snap_tol_mm,
+                            ctrl,
+                        );
+                        self.last_snap = snap_res;
+                        self.last_smart_guides = sg;
+                    } else if matches!(self.draft, Some(Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste { .. })) {
                         if let Some((pt, kind)) = self.spatial.nearest_reference_point(&self.doc, raw) {
                             self.last_snap = SnapResult { point: pt, kind: Some(kind) };
                         } else {
@@ -17770,12 +18151,40 @@ impl eframe::App for CadApp {
                     None
                 };
 
-                let pointer_on_widget = hovered_live_corner.is_some_and(|c| {
+                let hovered_sel_vertex = if self.tool == Tool::Select
+                    && self.draft.is_none()
+                    && !self.selected.is_empty()
+                    && self.mouse_over_canvas
+                    && !self.any_face_pick_active()
+                    && self.live_corner_drag.is_none()
+                {
                     self.last_screen_mouse
-                        .is_some_and(|sp| sp.distance(self.live_corner_widget_pos(canvas_rect, &c)) <= 14.0)
+                        .and_then(|sp| self.find_selected_segment_vertex(canvas_rect, sp, 12.0))
+                } else {
+                    None
+                };
+
+                let pointer_on_widget = hovered_live_corner.is_some_and(|c| {
+                    self.last_screen_mouse.is_some_and(|sp| {
+                        let d_widget = sp.distance(self.live_corner_widget_pos(canvas_rect, &c));
+                        if d_widget > 14.0 {
+                            return false;
+                        }
+                        if let Some((_, _, v_world, _)) = hovered_sel_vertex {
+                            let d_vertex = sp.distance(self.cam.world_to_screen(canvas_rect, v_world));
+                            if d_vertex <= d_widget {
+                                return false;
+                            }
+                        }
+                        true
+                    })
                 });
                 if pointer_on_widget && self.live_corner_drag.is_none() {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
+                } else if matches!(self.draft, Some(Draft::SelectVertexMove { .. })) {
+                    ctx.set_cursor_icon(CursorIcon::Grabbing);
+                } else if hovered_sel_vertex.is_some() && !ctrl && !shift && self.live_corner_drag.is_none() {
+                    ctx.set_cursor_icon(CursorIcon::Grab);
                 }
 
                 // Middle-click while a corner widget is visible (or while dragging) cycles:
@@ -18609,6 +19018,9 @@ impl eframe::App for CadApp {
                             | Draft::DimAnglePlace { .. }
                     )
                 );
+                let is_select_vertex_mode = matches!(self.draft, Some(Draft::SelectVertexMove { .. }));
+                let hovering_sel_vertex_pick =
+                    hovered_sel_vertex.is_some() && !pointer_on_widget && !ctrl && !shift;
                 let marquee_tool = !self.any_face_pick_active()
                     && !live_corner_consumed
                     && !is_clipboard_modal
@@ -18616,6 +19028,9 @@ impl eframe::App for CadApp {
                     && !is_parallel_repeat
                     && !is_dim_modal
                     && !transform_handle_active
+                    && !is_select_vertex_mode
+                    && !hovering_sel_vertex_pick
+                    && !self.suppress_select_release_click
                     && (matches!(
                         self.tool,
                         Tool::Select
@@ -19524,6 +19939,7 @@ impl eframe::App for CadApp {
                     || artwork_handle_active
                     || is_pen_active
                     || pencil_active
+                    || self.suppress_select_release_click
                 {
                     false
                 } else if marquee_tool {
@@ -19531,6 +19947,9 @@ impl eframe::App for CadApp {
                 } else {
                     primary_pressed
                 };
+                if self.suppress_select_release_click && !ctx.input(|i| i.pointer.primary_down()) {
+                    self.suppress_select_release_click = false;
+                }
 
                 if fire_primary {
                     let click_pos = ctx
@@ -19857,10 +20276,19 @@ impl eframe::App for CadApp {
                                 | Draft::ClipboardPickRef { .. }
                                 | Draft::ClipboardPaste { .. }
                                 | Draft::PenBezier { .. }
+                                | Draft::SelectVertexMove { .. }
+                                | Draft::ScaleExtendLine { .. }
                         )
                     )
                 {
                     self.draw_live_draft(&painter, canvas_rect, self.last_snap.point, ctrl, shift);
+                }
+                if let Some((_, _, v_world, _)) = hovered_sel_vertex {
+                    if !pointer_on_widget && !ctrl && !shift {
+                        let vs = self.cam.world_to_screen(canvas_rect, v_world);
+                        let ring_col = Color32::from_rgb(0x38, 0xbd, 0xf8);
+                        painter.circle_stroke(vs, 7.0, Stroke::new(1.8_f32, ring_col));
+                    }
                 }
                 if self.mouse_over_canvas {
                     renderer_2d::draw_snap_marker(&painter, canvas_rect, &self.cam, self.last_snap);

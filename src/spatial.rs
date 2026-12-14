@@ -551,14 +551,34 @@ impl SpatialIndex {
     /// segment endpoints, Bezier anchors, segment-segment intersections,
     /// segment-guide intersections, and guide-guide intersections.
     pub fn nearest_reference_point(&mut self, doc: &Document, pt: Vec2) -> Option<(Vec2, SnapKind)> {
+        self.nearest_reference_point_excluding(doc, pt, None, None)
+    }
+
+    /// Finds the exact nearest discrete point to `pt` across the document, optionally
+    /// excluding a segment by ID (e.g. the segment currently being edited) and/or a
+    /// forbidden coordinate (e.g. the fixed opposite vertex of that segment).
+    pub fn nearest_reference_point_excluding(
+        &mut self,
+        doc: &Document,
+        pt: Vec2,
+        exclude_seg_id: Option<u64>,
+        exclude_pt: Option<Vec2>,
+    ) -> Option<(Vec2, SnapKind)> {
         self.ensure_fresh(doc);
         let mut best_d = f64::INFINITY;
         let mut best_pt = pt;
         let mut best_kind: Option<SnapKind> = None;
+        let is_excluded_pt = |p: Vec2| exclude_pt.is_some_and(|ep| p.dist(ep) < 1e-3);
 
         // 1. All segment endpoints
         for seg in &doc.segments {
+            if Some(seg.id) == exclude_seg_id {
+                continue;
+            }
             for ep in [seg.p1, seg.p2] {
+                if is_excluded_pt(ep) {
+                    continue;
+                }
                 let d = pt.dist(ep);
                 if d < best_d {
                     best_d = d;
@@ -571,6 +591,9 @@ impl SpatialIndex {
         // 2. All Bezier anchors
         for bp in &doc.bezier_paths {
             for n in &bp.nodes {
+                if is_excluded_pt(n.anchor) {
+                    continue;
+                }
                 let d = pt.dist(n.anchor);
                 if d < best_d {
                     best_d = d;
@@ -587,6 +610,9 @@ impl SpatialIndex {
                 for j in (i + 1)..doc.guides.len() {
                     let (p2, v2) = doc.guides[j].line_def();
                     if let Some((_, _, ip)) = line_line_intersection(p1, v1, p2, v2) {
+                        if is_excluded_pt(ip) {
+                            continue;
+                        }
                         let d = pt.dist(ip);
                         if d < best_d {
                             best_d = d;
@@ -601,11 +627,17 @@ impl SpatialIndex {
         // 4. Segment-guide intersections
         if !doc.guides.is_empty() {
             for seg in &doc.segments {
+                if Some(seg.id) == exclude_seg_id {
+                    continue;
+                }
                 let va = seg.p2.sub(seg.p1);
                 for g in &doc.guides {
                     let (gp, gv) = g.line_def();
                     if let Some((t, _, ip)) = line_line_intersection(seg.p1, va, gp, gv) {
                         if (-1e-6..=1.0 + 1e-6).contains(&t) {
+                            if is_excluded_pt(ip) {
+                                continue;
+                            }
                             let d = pt.dist(ip);
                             if d < best_d {
                                 best_d = d;
@@ -629,6 +661,9 @@ impl SpatialIndex {
 
         for i in 0..candidates.len() {
             let a = candidates[i];
+            if Some(a.id) == exclude_seg_id {
+                continue;
+            }
             let a_min_x = a.p1.x.min(a.p2.x) - 1e-5;
             let a_max_x = a.p1.x.max(a.p2.x) + 1e-5;
             let a_min_y = a.p1.y.min(a.p2.y) - 1e-5;
@@ -636,6 +671,9 @@ impl SpatialIndex {
             let va = a.p2.sub(a.p1);
             for j in (i + 1)..candidates.len() {
                 let b = candidates[j];
+                if Some(b.id) == exclude_seg_id {
+                    continue;
+                }
                 let b_min_x = b.p1.x.min(b.p2.x);
                 let b_max_x = b.p1.x.max(b.p2.x);
                 let b_min_y = b.p1.y.min(b.p2.y);
@@ -646,6 +684,9 @@ impl SpatialIndex {
                 let vb = b.p2.sub(b.p1);
                 if let Some((t, u, ip)) = line_line_intersection(a.p1, va, b.p1, vb) {
                     if (-1e-6..=1.0 + 1e-6).contains(&t) && (-1e-6..=1.0 + 1e-6).contains(&u) {
+                        if is_excluded_pt(ip) {
+                            continue;
+                        }
                         let d = pt.dist(ip);
                         if d < best_d {
                             best_d = d;
@@ -658,5 +699,373 @@ impl SpatialIndex {
         }
 
         best_kind.map(|k| (best_pt, k))
+    }
+
+    /// Snaps a point constrained strictly to the trajectory ray `fixed_pt + t * dir` (`t >= 0.1`),
+    /// used when stretching or shortening a segment along its own trajectory (`Scale` S×2).
+    /// - When `ctrl` is true: returns the exact raw projection onto the trajectory with zero snapping
+    ///   and no smart guides.
+    /// - When `ctrl` is false: snaps to direct trajectory intersections with other segments/guides,
+    ///   collinear vertices, Illustrator-style H/V Smart Guides intersecting the trajectory, or
+    ///   hovered vertices/lines aligned onto the trajectory.
+    pub fn snap_along_trajectory(
+        &mut self,
+        doc: &Document,
+        seg_id: u64,
+        fixed_pt: Vec2,
+        dir: Vec2,
+        raw: Vec2,
+        tol: f64,
+        ctrl: bool,
+    ) -> (Vec2, SnapResult, SmartGuidesResult) {
+        let t_raw = raw.sub(fixed_pt).dot(dir).max(0.1);
+        let proj_raw = fixed_pt.add(dir.scale(t_raw));
+        if ctrl {
+            return (
+                proj_raw,
+                SnapResult {
+                    point: proj_raw,
+                    kind: None,
+                },
+                SmartGuidesResult::default(),
+            );
+        }
+
+        self.ensure_fresh(doc);
+
+        // Collect all external reference anchors (other segment endpoints, Bezier anchors, circle centers/quadrants).
+        let mut anchors: Vec<Vec2> = Vec::with_capacity(doc.segments.len() * 2 + doc.bezier_paths.len() * 2);
+        for s in &doc.segments {
+            if s.id == seg_id {
+                continue;
+            }
+            if s.p1.dist(fixed_pt) >= 1e-3 {
+                anchors.push(s.p1);
+            }
+            if s.p2.dist(fixed_pt) >= 1e-3 {
+                anchors.push(s.p2);
+            }
+        }
+        for bp in &doc.bezier_paths {
+            for n in &bp.nodes {
+                if n.anchor.dist(fixed_pt) >= 1e-3 {
+                    anchors.push(n.anchor);
+                }
+            }
+        }
+        for c in &self.circles {
+            for pt in [
+                c.center,
+                Vec2::new(c.center.x - c.radius, c.center.y),
+                Vec2::new(c.center.x + c.radius, c.center.y),
+                Vec2::new(c.center.x, c.center.y - c.radius),
+                Vec2::new(c.center.x, c.center.y + c.radius),
+            ] {
+                if pt.dist(fixed_pt) >= 1e-3 {
+                    anchors.push(pt);
+                }
+            }
+        }
+
+        // Check if cursor `raw` is hovering directly on an external anchor (vertex).
+        let mut hovered_anchor: Option<(f64, Vec2)> = None;
+        for &a in &anchors {
+            let d = raw.dist(a);
+            if d <= tol * 1.25 && hovered_anchor.map_or(true, |(bd, _)| d < bd) {
+                hovered_anchor = Some((d, a));
+            }
+        }
+        let hovered_anchor_pt = hovered_anchor.map(|(_, a)| a);
+
+        // 1. Direct hits along the trajectory ray (collinear vertices, segment crossings, guide crossings).
+        let mut best_direct: Option<(f64, Vec2, SnapKind)> = None;
+        for &a in &anchors {
+            let perp = a.sub(fixed_pt).cross(dir).abs();
+            if perp <= 0.25 {
+                let t = a.sub(fixed_pt).dot(dir);
+                if t >= 0.1 {
+                    let dt = (t - t_raw).abs();
+                    if dt <= tol * 1.25 {
+                        let pt = fixed_pt.add(dir.scale(t));
+                        if best_direct.map_or(true, |(bd, _, _)| dt < bd - 1e-4) {
+                            best_direct = Some((dt, pt, SnapKind::Endpoint));
+                        }
+                    }
+                }
+            }
+        }
+        for s in &doc.segments {
+            if s.id == seg_id {
+                continue;
+            }
+            let sv = s.p2.sub(s.p1);
+            if let Some((t, u, ip)) = line_line_intersection(fixed_pt, dir, s.p1, sv) {
+                if t >= 0.1 && (-1e-6..=1.0 + 1e-6).contains(&u) {
+                    let dt = (t - t_raw).abs();
+                    if dt <= tol * 1.25 {
+                        let kind = if u <= 1e-4 || u >= 1.0 - 1e-4 {
+                            SnapKind::Endpoint
+                        } else {
+                            SnapKind::Intersection
+                        };
+                        let better = match best_direct {
+                            None => true,
+                            Some((bd, _, bkind)) => {
+                                dt < bd - 1e-4
+                                    || ((dt - bd).abs() <= 1e-4
+                                        && kind == SnapKind::Endpoint
+                                        && bkind != SnapKind::Endpoint)
+                            }
+                        };
+                        if better {
+                            best_direct = Some((dt, ip, kind));
+                        }
+                    }
+                }
+            }
+        }
+        for g in &doc.guides {
+            let (gp, gv) = g.line_def();
+            if let Some((t, _, ip)) = line_line_intersection(fixed_pt, dir, gp, gv) {
+                if t >= 0.1 {
+                    let dt = (t - t_raw).abs();
+                    if dt <= tol * 1.25 && best_direct.map_or(true, |(bd, _, _)| dt < bd - 1e-4) {
+                        best_direct = Some((dt, ip, SnapKind::Intersection));
+                    }
+                }
+            }
+        }
+
+        // 2. Smart Guides (horizontal Y and vertical X alignment from external anchors intersecting the trajectory).
+        let align_tol = tol.max(0.25);
+        // (is_hovered, axis_err, dt, anchor_sep, t_val, ip, anchor)
+        let mut best_h: Option<(bool, f64, f64, f64, f64, Vec2, Vec2)> = None;
+        let mut best_v: Option<(bool, f64, f64, f64, f64, Vec2, Vec2)> = None;
+
+        for &a in &anchors {
+            let is_hov = hovered_anchor_pt.is_some_and(|ha| ha.dist(a) < 1e-4);
+
+            if dir.y.abs() > 1e-5 {
+                let t_h = (a.y - fixed_pt.y) / dir.y;
+                if t_h >= 0.1 {
+                    let dy = (proj_raw.y - a.y).abs();
+                    let dt = (t_h - t_raw).abs();
+                    if is_hov || (dy <= align_tol && dt <= tol * 1.5) {
+                        let ip = fixed_pt.add(dir.scale(t_h));
+                        let sep = a.dist(ip);
+                        let better = match best_h {
+                            None => true,
+                            Some((bhov, bdy, _, bsep, _, _, _)) => {
+                                (is_hov && !bhov)
+                                    || (is_hov == bhov
+                                        && (dy < bdy - 1e-4 || ((dy - bdy).abs() <= 1e-4 && sep < bsep)))
+                            }
+                        };
+                        if better {
+                            best_h = Some((is_hov, dy, dt, sep, t_h, ip, a));
+                        }
+                    }
+                }
+            }
+
+            if dir.x.abs() > 1e-5 {
+                let t_v = (a.x - fixed_pt.x) / dir.x;
+                if t_v >= 0.1 {
+                    let dx = (proj_raw.x - a.x).abs();
+                    let dt = (t_v - t_raw).abs();
+                    if is_hov || (dx <= align_tol && dt <= tol * 1.5) {
+                        let ip = fixed_pt.add(dir.scale(t_v));
+                        let sep = a.dist(ip);
+                        let better = match best_v {
+                            None => true,
+                            Some((bhov, bdx, _, bsep, _, _, _)) => {
+                                (is_hov && !bhov)
+                                    || (is_hov == bhov
+                                        && (dx < bdx - 1e-4 || ((dx - bdx).abs() <= 1e-4 && sep < bsep)))
+                            }
+                        };
+                        if better {
+                            best_v = Some((is_hov, dx, dt, sep, t_v, ip, a));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Helper to attach any visible H/V smart guides that align with a chosen trajectory point.
+        let attach_guides_for_pt = |pt: Vec2, anchors: &[Vec2]| -> SmartGuidesResult {
+            let mut sg = SmartGuidesResult::default();
+            let mut best_h_sep = f64::INFINITY;
+            let mut best_v_sep = f64::INFINITY;
+            for &a in anchors {
+                let sep = a.dist(pt);
+                if sep < 0.5 {
+                    continue;
+                }
+                if dir.y.abs() > 1e-5 && (a.y - pt.y).abs() <= 1e-3 && sep < best_h_sep {
+                    best_h_sep = sep;
+                    sg.h_guide = Some((a.y, a));
+                }
+                if dir.x.abs() > 1e-5 && (a.x - pt.x).abs() <= 1e-3 && sep < best_v_sep {
+                    best_v_sep = sep;
+                    sg.v_guide = Some((a.x, a));
+                }
+            }
+            sg
+        };
+
+        // Winner selection:
+        // 1) If cursor is directly hovering an external vertex (off-trajectory), honor its smart guide alignment first
+        //    unless there is a direct on-trajectory hit even closer to the cursor.
+        if let Some((_, ip, kind)) = best_direct {
+            let prefer_hov = hovered_anchor.is_some_and(|(hd, ha)| hd < raw.dist(ip) && ha.dist(ip) > 1e-2);
+            if !prefer_hov {
+                let sg = attach_guides_for_pt(ip, &anchors);
+                return (
+                    ip,
+                    SnapResult {
+                        point: ip,
+                        kind: Some(kind),
+                    },
+                    sg,
+                );
+            }
+        }
+
+        // 2) Smart Guide snap (horizontal and/or vertical alignment line intersecting trajectory)
+        match (best_h, best_v) {
+            (Some((hhov, _, hdt, _, ht, hip, ha)), Some((vhov, _, vdt, _, vt, vip, va))) => {
+                if (ht - vt).abs() < 1e-3 {
+                    let mut sg = SmartGuidesResult::default();
+                    if ha.dist(hip) >= 0.5 {
+                        sg.h_guide = Some((ha.y, ha));
+                    }
+                    if va.dist(hip) >= 0.5 {
+                        sg.v_guide = Some((va.x, va));
+                    }
+                    let kind = if hip.dist(ha) < 1e-3 || hip.dist(va) < 1e-3 {
+                        SnapKind::Endpoint
+                    } else {
+                        SnapKind::SmartGuide
+                    };
+                    return (
+                        hip,
+                        SnapResult {
+                            point: hip,
+                            kind: Some(kind),
+                        },
+                        sg,
+                    );
+                }
+                let pick_h = (hhov && !vhov) || (hhov == vhov && hdt <= vdt);
+                let (ip, anchor, is_h) = if pick_h { (hip, ha, true) } else { (vip, va, false) };
+                let mut sg = SmartGuidesResult::default();
+                if anchor.dist(ip) >= 0.5 {
+                    if is_h {
+                        sg.h_guide = Some((anchor.y, anchor));
+                    } else {
+                        sg.v_guide = Some((anchor.x, anchor));
+                    }
+                }
+                let kind = if ip.dist(anchor) < 1e-3 {
+                    SnapKind::Endpoint
+                } else {
+                    SnapKind::SmartGuide
+                };
+                return (
+                    ip,
+                    SnapResult {
+                        point: ip,
+                        kind: Some(kind),
+                    },
+                    sg,
+                );
+            }
+            (Some((_, _, _, _, _, ip, anchor)), None) => {
+                let mut sg = SmartGuidesResult::default();
+                if anchor.dist(ip) >= 0.5 {
+                    sg.h_guide = Some((anchor.y, anchor));
+                }
+                let kind = if ip.dist(anchor) < 1e-3 {
+                    SnapKind::Endpoint
+                } else {
+                    SnapKind::SmartGuide
+                };
+                return (
+                    ip,
+                    SnapResult {
+                        point: ip,
+                        kind: Some(kind),
+                    },
+                    sg,
+                );
+            }
+            (None, Some((_, _, _, _, _, ip, anchor))) => {
+                let mut sg = SmartGuidesResult::default();
+                if anchor.dist(ip) >= 0.5 {
+                    sg.v_guide = Some((anchor.x, anchor));
+                }
+                let kind = if ip.dist(anchor) < 1e-3 {
+                    SnapKind::Endpoint
+                } else {
+                    SnapKind::SmartGuide
+                };
+                return (
+                    ip,
+                    SnapResult {
+                        point: ip,
+                        kind: Some(kind),
+                    },
+                    sg,
+                );
+            }
+            (None, None) => {}
+        }
+
+        // 3) Cursor hovering directly over another segment's edge (e.g. an angled line whose extension crosses trajectory)
+        let mut best_edge_ext: Option<(f64, Vec2, Vec2)> = None;
+        for s in &doc.segments {
+            if s.id == seg_id {
+                continue;
+            }
+            let d_seg = dist_point_to_segment(raw, s.p1, s.p2);
+            if d_seg <= tol {
+                let sv = s.p2.sub(s.p1);
+                if let Some((t, _, ip)) = line_line_intersection(fixed_pt, dir, s.p1, sv) {
+                    if t >= 0.1 && (t - t_raw).abs() <= tol * 3.0 {
+                        if best_edge_ext.map_or(true, |(bd, _, _)| d_seg < bd) {
+                            let near_ep = if raw.dist(s.p1) <= raw.dist(s.p2) { s.p1 } else { s.p2 };
+                            best_edge_ext = Some((d_seg, ip, near_ep));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, ip, anchor)) = best_edge_ext {
+            let mut sg = SmartGuidesResult::default();
+            if dir.y.abs() > 1e-5 && (anchor.y - ip.y).abs() <= 1e-2 && anchor.dist(ip) >= 0.5 {
+                sg.h_guide = Some((ip.y, anchor));
+            }
+            if dir.x.abs() > 1e-5 && (anchor.x - ip.x).abs() <= 1e-2 && anchor.dist(ip) >= 0.5 {
+                sg.v_guide = Some((ip.x, anchor));
+            }
+            return (
+                ip,
+                SnapResult {
+                    point: ip,
+                    kind: Some(SnapKind::Intersection),
+                },
+                sg,
+            );
+        }
+
+        (
+            proj_raw,
+            SnapResult {
+                point: proj_raw,
+                kind: None,
+            },
+            SmartGuidesResult::default(),
+        )
     }
 }
