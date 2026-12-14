@@ -409,6 +409,511 @@ pub struct FoldOptions<'a> {
     pub crease_width_scale: Option<f64>,
 }
 
+/// Plans a physically coherent, non-self-intersecting multi-stage folding sequence
+/// `(face_id, step_number)` (1-based) adapted to the structural topology of `planar`:
+/// - **Mailers / Double-wall Trays (e.g. FEFCO 0427 / `#150010`)**:
+///   1) Primary walls (front/back carrying corner flaps) rise 90°,
+///   2) Corner flaps fold 90° inward while side walls are still flat,
+///   3) Secondary/outer side walls rise 90° cleanly outside the corner flaps,
+///   4) Double-wall top rails fold 90° over the corner flaps,
+///   5) Double-wall inner locking panels fold 90° down into the base slots,
+///   6) Lid side dust wings fold 90° inward before the lid closes,
+///   7) Top lid closes 90°,
+///   8) Front tuck corner tabs fold 90° inward,
+///   9) Front tuck flap closes 90° to seal the box.
+/// - **Tubular Sleeves (B1 / RSC / Estuches / Tuck boxes)**:
+///   1) Main body walls wrap into the rectangular tube by BFS depth (no sweeping collisions),
+///   2) Minor / side dust flaps fold 90° inward first,
+///   3) Major outer flaps / lids close 90° over the dust flaps (staggered if full-overlap),
+///   4) Tuck tongues fold 90° into the box after their lid closes.
+/// - **Simple Trays & General CAD Dielines**:
+///   Opposite pairs of walls rise cleanly without colliding, followed by corner tabs and outer covers.
+pub fn plan_coherent_auto_fold_steps(
+    planar: &PlanarGraph,
+    _root_face_id: Option<usize>,
+) -> Vec<(usize, usize)> {
+    let n_faces = planar.faces.len();
+    if n_faces <= 1 || planar.hinges.is_empty() {
+        return Vec::new();
+    }
+    let fold_root = planar
+        .base_face_id
+        .filter(|&id| id < n_faces && !planar.faces[id].is_hole)
+        .or_else(|| planar.faces.iter().find(|f| !f.is_hole).map(|f| f.id))
+        .unwrap_or(0);
+
+    // 1. Build canonical BFS kinematic tree over solid (non-hole) faces
+    let mut adj: Vec<Vec<(usize, Vec2, Vec2)>> = vec![Vec::new(); n_faces];
+    for h in &planar.hinges {
+        if h.face_a < n_faces
+            && h.face_b < n_faces
+            && !planar.faces[h.face_a].is_hole
+            && !planar.faces[h.face_b].is_hole
+        {
+            adj[h.face_a].push((h.face_b, h.p1, h.p2));
+            adj[h.face_b].push((h.face_a, h.p1, h.p2));
+        }
+    }
+
+    let mut visited = vec![false; n_faces];
+    let mut parent: Vec<Option<usize>> = vec![None; n_faces];
+    let mut depth = vec![0usize; n_faces];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n_faces];
+    let mut hinge_dir = vec![Vec2::new(1.0, 0.0); n_faces];
+    let mut hinge_len = vec![0.0_f64; n_faces];
+    let mut outward_span = vec![0.0_f64; n_faces];
+
+    visited[fold_root] = true;
+    let mut q = VecDeque::new();
+    q.push_back(fold_root);
+    let mut bfs_order: Vec<usize> = Vec::new();
+
+    while let Some(u) = q.pop_front() {
+        for &(v, p1, p2) in &adj[u] {
+            if visited[v] {
+                continue;
+            }
+            visited[v] = true;
+            parent[v] = Some(u);
+            depth[v] = depth[u] + 1;
+            children[u].push(v);
+            let d = p2 - p1;
+            let len = d.len().max(1e-6);
+            let dir = Vec2::new(d.x / len, d.y / len);
+            hinge_dir[v] = dir;
+            hinge_len[v] = len;
+            let span = planar.faces[v]
+                .polygon
+                .iter()
+                .map(|&pt| {
+                    let rel = pt - p1;
+                    (rel.x * dir.y - rel.y * dir.x).abs()
+                })
+                .fold(0.0_f64, f64::max);
+            outward_span[v] = span;
+            bfs_order.push(v);
+            q.push_back(v);
+        }
+    }
+
+    if bfs_order.is_empty() {
+        return Vec::new();
+    }
+
+    let is_parallel = |a: Vec2, b: Vec2| -> bool { (a.x * b.x + a.y * b.y).abs() > 0.7071 };
+    let is_oblique = |d: Vec2| -> bool { d.x.abs() > 0.25 && d.y.abs() > 0.25 };
+
+    let mut stage_of: Vec<Option<usize>> = vec![None; n_faces];
+
+    fn assign_descendants_by_depth(
+        root: usize,
+        start_stage: usize,
+        children: &[Vec<usize>],
+        stage_of: &mut [Option<usize>],
+    ) -> usize {
+        let mut max_s = start_stage;
+        let mut dq = VecDeque::new();
+        for &c in &children[root] {
+            dq.push_back((c, start_stage));
+        }
+        while let Some((node, st)) = dq.pop_front() {
+            if stage_of[node].is_none() {
+                stage_of[node] = Some(st);
+                max_s = max_s.max(st + 1);
+            }
+            for &ch in &children[node] {
+                dq.push_back((ch, st + 1));
+            }
+        }
+        max_s
+    }
+
+    // Recursively schedules a closing lid/flap subtree so:
+    // 1) Perpendicular dust wings / corner tabs fold IN first (before the lid/tuck enters the box),
+    // 2) The lid/flap itself closes next,
+    // 3) Parallel tuck tongues / extensions fold IN after the lid is closed.
+    fn schedule_closing_subtree(
+        fid: usize,
+        start_stage: usize,
+        children: &[Vec<usize>],
+        hinge_dir: &[Vec2],
+        stage_of: &mut [Option<usize>],
+    ) -> usize {
+        let is_par = |a: Vec2, b: Vec2| (a.x * b.x + a.y * b.y).abs() > 0.7071;
+        let is_obl = |d: Vec2| d.x.abs() > 0.25 && d.y.abs() > 0.25;
+
+        let mut perp_wings = Vec::new();
+        let mut par_tucks = Vec::new();
+        let mut obl_children = Vec::new();
+        for &c in &children[fid] {
+            if is_obl(hinge_dir[c]) {
+                obl_children.push(c);
+            } else if is_par(hinge_dir[c], hinge_dir[fid]) {
+                par_tucks.push(c);
+            } else {
+                perp_wings.push(c);
+            }
+        }
+
+        let mut cur = start_stage;
+        if !perp_wings.is_empty() {
+            let mut wing_end = cur + 1;
+            for &w in &perp_wings {
+                if stage_of[w].is_none() {
+                    stage_of[w] = Some(cur);
+                }
+                let e = assign_descendants_by_depth(w, cur + 1, children, stage_of);
+                wing_end = wing_end.max(e);
+            }
+            cur = wing_end;
+        }
+
+        if stage_of[fid].is_none() {
+            stage_of[fid] = Some(cur);
+        }
+        let mut next = cur + 1;
+
+        if !obl_children.is_empty() {
+            for &oc in &obl_children {
+                if stage_of[oc].is_none() {
+                    stage_of[oc] = Some(cur);
+                }
+                let e = assign_descendants_by_depth(oc, cur + 1, children, stage_of);
+                next = next.max(e);
+            }
+        }
+
+        if !par_tucks.is_empty() {
+            let mut tuck_end = next;
+            for &t in &par_tucks {
+                let e = schedule_closing_subtree(t, next, children, hinge_dir, stage_of);
+                tuck_end = tuck_end.max(e);
+            }
+            next = tuck_end;
+        }
+        next
+    }
+
+    let analysis = crate::parametric::analyze_dieline(planar);
+    let base_face = &planar.faces[fold_root];
+    let base_area = base_face.area_mm2.max(1.0);
+    let base_w = (base_face.bbox_max.x - base_face.bbox_min.x).max(1.0);
+    let base_h = (base_face.bbox_max.y - base_face.bbox_min.y).max(1.0);
+
+    match analysis.topology {
+        crate::parametric::BoxTopology::SleeveHorizontal
+        | crate::parametric::BoxTopology::SleeveVertical => {
+            let sleeve_hinge_vertical =
+                matches!(analysis.topology, crate::parametric::BoxTopology::SleeveHorizontal);
+            let aligned_with_sleeve = |d: Vec2| -> bool {
+                if is_oblique(d) {
+                    false
+                } else if sleeve_hinge_vertical {
+                    d.y.abs() >= d.x.abs()
+                } else {
+                    d.x.abs() > d.y.abs()
+                }
+            };
+
+            // Identify tubular body chain (all hinges along the sleeve axis from BASE)
+            let mut is_body = vec![false; n_faces];
+            is_body[fold_root] = true;
+            let mut max_body_depth = 0usize;
+            for &fid in &bfs_order {
+                if let Some(p) = parent[fid] {
+                    if is_body[p] && aligned_with_sleeve(hinge_dir[fid]) {
+                        is_body[fid] = true;
+                        stage_of[fid] = Some(depth[fid]);
+                        max_body_depth = max_body_depth.max(depth[fid]);
+                    }
+                }
+            }
+
+            let mut cur_stage = max_body_depth + 1;
+
+            // Collect end-closure roots branching off the tubular body walls
+            let mut side_pos: Vec<usize> = Vec::new();
+            let mut side_neg: Vec<usize> = Vec::new();
+            for &fid in &bfs_order {
+                if is_body[fid] {
+                    continue;
+                }
+                if let Some(p) = parent[fid] {
+                    if is_body[p] {
+                        let fc = planar.faces[fid].centroid;
+                        let pc = planar.faces[p].centroid;
+                        let is_pos = if sleeve_hinge_vertical {
+                            fc.y >= pc.y
+                        } else {
+                            fc.x >= pc.x
+                        };
+                        if is_pos {
+                            side_pos.push(fid);
+                        } else {
+                            side_neg.push(fid);
+                        }
+                    }
+                }
+            }
+
+            // Classify each end's closure roots into Minor/Dust flaps (fold first) vs Major/Lids (fold over them)
+            let mut all_minor: Vec<usize> = Vec::new();
+            let mut sides_major: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+            for (si, side_roots) in [&side_neg, &side_pos].into_iter().enumerate() {
+                if side_roots.is_empty() {
+                    continue;
+                }
+                let has_par_child = |r: usize| {
+                    children[r]
+                        .iter()
+                        .any(|&c| !is_oblique(hinge_dir[c]) && is_parallel(hinge_dir[c], hinge_dir[r]))
+                };
+                let any_tuck_lid = side_roots.iter().any(|&r| has_par_child(r));
+                let max_hl = side_roots
+                    .iter()
+                    .map(|&r| hinge_len[r])
+                    .fold(0.0_f64, f64::max);
+                let min_hl = side_roots
+                    .iter()
+                    .map(|&r| hinge_len[r])
+                    .fold(f64::INFINITY, f64::min);
+                let nearly_square = max_hl > 1e-3 && (min_hl / max_hl) >= 0.92;
+
+                for &r in side_roots {
+                    let is_minor = if any_tuck_lid {
+                        !has_par_child(r)
+                    } else if nearly_square {
+                        parent[r].map_or(false, |p| depth[p] % 2 == 1)
+                    } else {
+                        hinge_len[r] < max_hl * 0.92
+                    };
+                    if is_minor {
+                        all_minor.push(r);
+                    } else {
+                        sides_major[si].push(r);
+                    }
+                }
+            }
+
+            // Stage: fold all Minor / Dust flaps inward first
+            if !all_minor.is_empty() {
+                let mut minor_end = cur_stage + 1;
+                for &m in &all_minor {
+                    let e = schedule_closing_subtree(m, cur_stage, &children, &hinge_dir, &mut stage_of);
+                    minor_end = minor_end.max(e);
+                }
+                cur_stage = minor_end;
+            }
+
+            // Stage: fold Major flaps / Lids + Tuck tongues over the already-folded dust flaps
+            let opening_span = if sleeve_hinge_vertical {
+                analysis.width_mm.min(analysis.length_mm).max(1.0)
+            } else {
+                analysis.width_mm.min(analysis.length_mm).max(1.0)
+            };
+            let mut major_end = cur_stage;
+            for majors in &sides_major {
+                if majors.is_empty() {
+                    continue;
+                }
+                let total_major_span: f64 = majors.iter().map(|&r| outward_span[r]).sum();
+                let overlaps = majors.len() >= 2 && total_major_span > opening_span * 1.08;
+                let mut side_cursor = cur_stage;
+                for &r in majors {
+                    let e = schedule_closing_subtree(r, side_cursor, &children, &hinge_dir, &mut stage_of);
+                    if overlaps {
+                        side_cursor = e;
+                    }
+                    major_end = major_end.max(e);
+                }
+            }
+            let _ = major_end;
+        }
+        crate::parametric::BoxTopology::Tray => {
+            let walls = &children[fold_root];
+            let base_min_dim = base_w.min(base_h);
+
+            let is_rollover_rail = |w: usize, c: usize| -> bool {
+                is_parallel(hinge_dir[c], hinge_dir[w])
+                    && !children[c].is_empty()
+                    && (outward_span[c] < 0.42 * outward_span[w].max(1.0)
+                        || planar.faces[c].area_mm2 < 0.35 * planar.faces[w].area_mm2.max(1.0))
+            };
+            let is_main_lid = |w: usize, c: usize| -> bool {
+                is_parallel(hinge_dir[c], hinge_dir[w])
+                    && !is_rollover_rail(w, c)
+                    && (planar.faces[c].area_mm2 >= 0.38 * base_area
+                        || outward_span[c] >= 0.48 * base_min_dim)
+            };
+            let has_corner_flaps = |w: usize| -> bool {
+                children[w]
+                    .iter()
+                    .any(|&c| !is_parallel(hinge_dir[c], hinge_dir[w]))
+            };
+            let has_rollover = |w: usize| -> bool {
+                children[w].iter().any(|&c| is_rollover_rail(w, c))
+            };
+
+            let any_corner = walls.iter().any(|&w| has_corner_flaps(w));
+            let any_rollover = walls.iter().any(|&w| has_rollover(w));
+
+            let mut group_a: Vec<usize> = Vec::new();
+            let mut group_b: Vec<usize> = Vec::new();
+            if any_corner || any_rollover {
+                for &w in walls {
+                    if has_rollover(w) || (any_corner && !has_corner_flaps(w)) {
+                        group_b.push(w);
+                    } else {
+                        group_a.push(w);
+                    }
+                }
+                if group_a.is_empty() {
+                    std::mem::swap(&mut group_a, &mut group_b);
+                }
+            } else {
+                // Plain tray with no corner flaps & no double-walls: fold opposite wall pairs sequentially
+                for &w in walls {
+                    if hinge_dir[w].x.abs() >= hinge_dir[w].y.abs() {
+                        group_a.push(w);
+                    } else {
+                        group_b.push(w);
+                    }
+                }
+                if group_a.is_empty() {
+                    std::mem::swap(&mut group_a, &mut group_b);
+                }
+            }
+
+            let mut cur_stage = 1usize;
+
+            // Stage 1: Group A primary walls rise 90°
+            if !group_a.is_empty() {
+                for &w in &group_a {
+                    stage_of[w] = Some(cur_stage);
+                }
+                cur_stage += 1;
+            }
+
+            // Stage 2: Perpendicular corner flaps on Group A walls fold 90° inward (while Group B walls are still flat!)
+            let mut a_corners_end = cur_stage;
+            for &w in &group_a {
+                for &c in &children[w] {
+                    if !is_parallel(hinge_dir[c], hinge_dir[w]) {
+                        stage_of[c] = Some(cur_stage);
+                        let e = assign_descendants_by_depth(c, cur_stage + 1, &children, &mut stage_of);
+                        a_corners_end = a_corners_end.max(e.max(cur_stage + 1));
+                    }
+                }
+            }
+            cur_stage = a_corners_end;
+
+            // Stage 3: Group B secondary/outer side walls rise 90° outside the folded corner flaps
+            if !group_b.is_empty() {
+                for &w in &group_b {
+                    stage_of[w] = Some(cur_stage);
+                }
+                cur_stage += 1;
+            }
+
+            // Stage 4: Any perpendicular corner flaps on Group B walls
+            let mut b_corners_end = cur_stage;
+            for &w in &group_b {
+                for &c in &children[w] {
+                    if !is_parallel(hinge_dir[c], hinge_dir[w]) {
+                        stage_of[c] = Some(cur_stage);
+                        let e = assign_descendants_by_depth(c, cur_stage + 1, &children, &mut stage_of);
+                        b_corners_end = b_corners_end.max(e.max(cur_stage + 1));
+                    }
+                }
+            }
+            cur_stage = b_corners_end;
+
+            // Stage 5+: Double-wall roll-over rails (A2/A10) and inner locking walls (A1/A11),
+            // plus any small non-lid parallel lips on walls
+            let mut rollover_end = cur_stage;
+            for &w in walls {
+                for &c in &children[w] {
+                    if is_parallel(hinge_dir[c], hinge_dir[w]) && !is_main_lid(w, c) {
+                        if stage_of[c].is_none() {
+                            stage_of[c] = Some(cur_stage);
+                        }
+                        let e = assign_descendants_by_depth(c, cur_stage + 1, &children, &mut stage_of);
+                        rollover_end = rollover_end.max(e.max(cur_stage + 1));
+                    }
+                }
+            }
+            cur_stage = rollover_end;
+
+            // Final stages: Main Top Lids (e.g. Solapa sup-5), with dust wings folded BEFORE lid closes
+            // and front tuck + tuck corner tabs closing AFTER lid closes!
+            let mut lids: Vec<(usize, usize)> = Vec::new();
+            for &w in walls {
+                for &c in &children[w] {
+                    if is_main_lid(w, c) {
+                        lids.push((w, c));
+                    }
+                }
+            }
+            if !lids.is_empty() {
+                let total_lid_span: f64 = lids.iter().map(|&(_, c)| outward_span[c]).sum();
+                let lids_overlap = lids.len() >= 2 && total_lid_span > base_min_dim * 1.08;
+                let mut lid_cursor = cur_stage;
+                for &(_, lid) in &lids {
+                    let e = schedule_closing_subtree(lid, lid_cursor, &children, &hinge_dir, &mut stage_of);
+                    if lids_overlap {
+                        lid_cursor = e;
+                    }
+                }
+            }
+        }
+        _ => {
+            // General fallback: fold sequentially by BFS depth from BASE
+            for &fid in &bfs_order {
+                stage_of[fid] = Some(depth[fid].max(1));
+            }
+        }
+    }
+
+    // Catch-all for any unassigned reachable solid face (e.g. unusual custom CAD branches)
+    let mut fallback_base = stage_of
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut unassigned_by_depth: Vec<(usize, usize)> = bfs_order
+        .iter()
+        .copied()
+        .filter(|&fid| stage_of[fid].is_none())
+        .map(|fid| (depth[fid], fid))
+        .collect();
+    if !unassigned_by_depth.is_empty() {
+        unassigned_by_depth.sort_unstable();
+        let min_d = unassigned_by_depth[0].0;
+        for (d, fid) in unassigned_by_depth {
+            stage_of[fid] = Some(fallback_base + (d - min_d));
+        }
+        fallback_base += 1;
+    }
+    let _ = fallback_base;
+
+    // Compact stage numbers cleanly to 1..=K with no empty gaps
+    let mut used_stages: Vec<usize> = stage_of.iter().flatten().copied().collect();
+    used_stages.sort_unstable();
+    used_stages.dedup();
+
+    let mut out = Vec::with_capacity(bfs_order.len());
+    for &fid in &bfs_order {
+        if let Some(raw_st) = stage_of[fid] {
+            if let Ok(compact_idx) = used_stages.binary_search(&raw_st) {
+                out.push((fid, compact_idx + 1));
+            }
+        }
+    }
+    out
+}
+
 /// Computes the exact current fold angle (in radians) for every face in `planar`
 /// given `fold_progress` (`0.0` = 0°, `1.0` = 90°, `2.0` = 180°) and `opts`.
 pub fn compute_current_face_angles(
@@ -903,15 +1408,17 @@ fn pt_in_tri_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
 }
 
 /// Ear-clipping triangulation of a CCW 2D polygon returning vertex index triples.
+/// Safely handles duplicate bridge vertices produced by `triangulate_ccw_with_holes`.
 fn triangulate_ccw(poly: &[Vec2]) -> Vec<[usize; 3]> {
     let n = poly.len();
     if n < 3 {
         return Vec::new();
     }
     let mut idx: Vec<usize> = (0..n).collect();
-    let mut out = Vec::with_capacity(n - 2);
-    let mut guard = n * n + 4;
+    let mut out = Vec::with_capacity(n.saturating_sub(2));
+    let mut guard = n * n + 8;
     let mut i = 0usize;
+    let mut relaxed = false;
     while idx.len() > 3 && guard > 0 {
         guard -= 1;
         let len = idx.len();
@@ -921,29 +1428,195 @@ fn triangulate_ccw(poly: &[Vec2]) -> Vec<[usize; 3]> {
         let a = poly[prev];
         let b = poly[curr];
         let c = poly[next];
-        if tri_cross_2d(a, b, c) > 1e-6 {
+        let cross = tri_cross_2d(a, b, c);
+        if cross > 1e-6 || (relaxed && cross >= -1e-6) {
             let mut inside = false;
             for &k in &idx {
                 if k == prev || k == curr || k == next {
                     continue;
                 }
-                if pt_in_tri_2d(poly[k], a, b, c) {
+                let pk = poly[k];
+                // Skip coincident bridge endpoints from hole splicing
+                if pk.dist(a) < 1e-7 || pk.dist(b) < 1e-7 || pk.dist(c) < 1e-7 {
+                    continue;
+                }
+                if pt_in_tri_2d(pk, a, b, c) {
                     inside = true;
                     break;
                 }
             }
             if !inside {
-                out.push([prev, curr, next]);
+                if cross.abs() > 1e-8 {
+                    out.push([prev, curr, next]);
+                }
                 idx.remove(i % len);
+                relaxed = false;
+                if i >= idx.len() {
+                    i = 0;
+                }
                 continue;
             }
         }
         i = (i + 1) % idx.len();
+        if !relaxed && guard < n * 2 {
+            relaxed = true;
+        }
     }
     if idx.len() == 3 {
-        out.push([idx[0], idx[1], idx[2]]);
+        let a = poly[idx[0]];
+        let b = poly[idx[1]];
+        let c = poly[idx[2]];
+        if tri_cross_2d(a, b, c).abs() > 1e-8 {
+            out.push([idx[0], idx[1], idx[2]]);
+        }
     }
     out
+}
+
+fn polygon_signed_area_2d(poly: &[Vec2]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut s = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        s += a.x * b.y - b.x * a.y;
+    }
+    0.5 * s
+}
+
+fn clean_ring_2d(ring: &[Vec2], want_ccw: bool) -> Vec<Vec2> {
+    let mut pts: Vec<Vec2> = Vec::with_capacity(ring.len());
+    for &p in ring {
+        if pts.last().map_or(true, |last| last.dist(p) > 1e-6) {
+            pts.push(p);
+        }
+    }
+    while pts.len() >= 2 && pts.first().unwrap().dist(*pts.last().unwrap()) <= 1e-6 {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+    let area = polygon_signed_area_2d(&pts);
+    if (want_ccw && area < 0.0) || (!want_ccw && area > 0.0) {
+        pts.reverse();
+    }
+    pts
+}
+
+/// Triangulates a CCW outer polygon with zero or more interior cutout holes using
+/// Eberly's mutually-visible horizontal bridge splicing + ear clipping.
+/// Returns `(merged_vertices, triangle_index_triples)`.
+pub fn triangulate_ccw_with_holes(outer: &[Vec2], holes: &[Vec<Vec2>]) -> (Vec<Vec2>, Vec<[usize; 3]>) {
+    if holes.is_empty() {
+        return (outer.to_vec(), triangulate_ccw(outer));
+    }
+    let mut poly = clean_ring_2d(outer, true);
+    if poly.len() < 3 {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Prepare CW hole rings sorted by descending maximum X coordinate (rightmost hole bridged first)
+    let mut cw_holes: Vec<(f64, usize, Vec<Vec2>)> = holes
+        .iter()
+        .filter_map(|h| {
+            let cleaned = clean_ring_2d(h, false);
+            if cleaned.len() < 3 {
+                return None;
+            }
+            let (m_idx, m_pt) = cleaned
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.x.total_cmp(&b.x).then_with(|| b.y.total_cmp(&a.y))
+                })?;
+            Some((m_pt.x, m_idx, cleaned))
+        })
+        .collect();
+    cw_holes.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, m_idx, hole) in cw_holes {
+        let m = hole[m_idx];
+        let n = poly.len();
+        let mut best_ix = f64::INFINITY;
+        let mut hit_v_idx: Option<usize> = None;
+
+        // Cast +X ray from rightmost hole vertex `m` against all edges of `poly`
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let a = poly[i];
+            let b = poly[j];
+            if (a.y <= m.y && b.y > m.y) || (b.y <= m.y && a.y > m.y) {
+                let dy = b.y - a.y;
+                if dy.abs() > 1e-12 {
+                    let ix = a.x + (m.y - a.y) * (b.x - a.x) / dy;
+                    if ix >= m.x - 1e-7 && ix < best_ix {
+                        best_ix = ix;
+                        hit_v_idx = Some(if a.x >= b.x { i } else { j });
+                    }
+                }
+            } else if (a.y - m.y).abs() <= 1e-7 && a.x >= m.x - 1e-7 && a.x < best_ix {
+                best_ix = a.x;
+                hit_v_idx = Some(i);
+            }
+        }
+
+        let bridge_idx = if let Some(p_idx) = hit_v_idx {
+            let i_pt = Vec2::new(best_ix, m.y);
+            let p_pt = poly[p_idx];
+            let mut chosen = p_idx;
+            if p_pt.dist(i_pt) > 1e-7 {
+                // Check if any reflex vertex of `poly` lies inside triangle (m, i_pt, p_pt)
+                let mut best_angle = f64::INFINITY;
+                let mut best_dist = f64::INFINITY;
+                for k in 0..n {
+                    if k == p_idx {
+                        continue;
+                    }
+                    let rk = poly[k];
+                    if rk.x < m.x - 1e-7 || rk.dist(m) < 1e-7 || rk.dist(p_pt) < 1e-7 {
+                        continue;
+                    }
+                    let prev = poly[(k + n - 1) % n];
+                    let next = poly[(k + 1) % n];
+                    if tri_cross_2d(prev, rk, next) >= 1e-7 {
+                        continue; // strictly convex vertex cannot block visibility
+                    }
+                    if pt_in_tri_2d(rk, m, i_pt, p_pt) {
+                        let ang = (rk.y - m.y).abs().atan2((rk.x - m.x).max(1e-9));
+                        let d = rk.dist(m);
+                        if ang < best_angle - 1e-7 || ((ang - best_angle).abs() <= 1e-7 && d < best_dist) {
+                            best_angle = ang;
+                            best_dist = d;
+                            chosen = k;
+                        }
+                    }
+                }
+            }
+            chosen
+        } else {
+            (0..n)
+                .min_by(|&a, &b| poly[a].dist(m).total_cmp(&poly[b].dist(m)))
+                .unwrap_or(0)
+        };
+
+        // Splice bridge: poly[..=bridge_idx] -> hole (full CW loop from m_idx) -> poly[bridge_idx..]
+        let mut merged = Vec::with_capacity(n + hole.len() + 2);
+        merged.extend_from_slice(&poly[..=bridge_idx]);
+        for k in 0..=hole.len() {
+            merged.push(hole[(m_idx + k) % hole.len()]);
+        }
+        merged.push(poly[bridge_idx]);
+        if bridge_idx + 1 < n {
+            merged.extend_from_slice(&poly[bridge_idx + 1..]);
+        }
+        poly = merged;
+    }
+
+    let tris = triangulate_ccw(&poly);
+    (poly, tris)
 }
 
 /// Precomputed unit tangent and inward normal of a fold crease line belonging to a face.
@@ -1238,9 +1911,12 @@ pub fn build_folded_mesh_with_options(
     let step_ratios = [0.18_f64, 0.42, 0.72, 1.0];
 
     for face in &planar.faces {
+        if face.is_hole {
+            continue;
+        }
         let xf = transforms[face.id].unwrap();
         let is_base = face.id == support_root;
-        let tris_2d = triangulate_ccw(&face.polygon);
+        let (poly_verts, tris_2d) = triangulate_ccw_with_holes(&face.polygon, &face.holes);
         if tris_2d.is_empty() {
             continue;
         }
@@ -1279,7 +1955,7 @@ pub fn build_folded_mesh_with_options(
         // 1. Subdivide triangulated face into parallel crease bands along every fold hinge
         let mut sub_polys: Vec<Vec<Vec2>> = tris_2d
             .into_iter()
-            .map(|[i0, i1, i2]| vec![face.polygon[i0], face.polygon[i1], face.polygon[i2]])
+            .map(|[i0, i1, i2]| vec![poly_verts[i0], poly_verts[i1], poly_verts[i2]])
             .collect();
         for hd in &face_hinges {
             let n_vec = Vec2::new(hd.nx, hd.ny);
@@ -1387,112 +2063,124 @@ pub fn build_folded_mesh_with_options(
             }
         }
 
-        // 3. Corrugated cardboard thickness side walls ONLY on real cut edges & cut holes/islands
+        // 3. Corrugated cardboard thickness side walls ONLY on real cut edges & interior cutout holes
         //    (NEVER on fold hinges — fold hinges are bridged seamlessly as continuous outer & inner skins!).
         //    Flutes ALWAYS run vertically along Y in 2D -> U = (p.x - global_min_x) / flute_wave_span_mm!
-        let m = face.polygon.len();
-        for i in 0..m {
-            let a = face.polygon[i];
-            let b = face.polygon[(i + 1) % m];
-            let seg_len = a.dist(b);
-            if seg_len < 1e-4 {
-                continue;
+        let mut wall_rings: Vec<(Vec<Vec2>, bool)> = Vec::with_capacity(1 + face.holes.len());
+        wall_rings.push((face.polygon.clone(), false));
+        for hole in &face.holes {
+            let cw_hole = clean_ring_2d(hole, false);
+            if cw_hole.len() >= 3 {
+                wall_rings.push((cw_hole, true));
             }
-            let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-            let is_hinge_edge = face_hinges.iter().any(|hd| {
-                let dm = ((mid.x - hd.p1.x) * hd.nx + (mid.y - hd.p1.y) * hd.ny).abs();
-                let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
-                let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
-                let along_m = (mid.x - hd.p1.x) * hd.tx + (mid.y - hd.p1.y) * hd.ty;
-                dm <= 0.35 && da <= 0.35 && db <= 0.35 && along_m >= -0.35 && along_m <= hd.len + 0.35
-            });
-            if is_hinge_edge {
-                continue;
-            }
-            let min_dist_hinge = face_hinges
-                .iter()
-                .map(|hd| {
-                    let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
-                    let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
-                    da.min(db)
-                })
-                .fold(f64::INFINITY, f64::min);
-            let num_sub = if min_dist_hinge <= crease_w * 1.25 {
-                ((seg_len / (crease_w * 0.25)).ceil() as usize).clamp(1, 10)
-            } else {
-                // Subdivide long edges (~30 mm chunks) so Painter's-algorithm depth sorting stays crisp
-                ((seg_len / 30.0).ceil() as usize).clamp(1, 12)
-            };
+        }
+        for (ring, is_hole_ring) in &wall_rings {
+            let m = ring.len();
+            for i in 0..m {
+                let a = ring[i];
+                let b = ring[(i + 1) % m];
+                let seg_len = a.dist(b);
+                if seg_len < 1e-4 {
+                    continue;
+                }
+                if !*is_hole_ring {
+                    let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                    let is_hinge_edge = face_hinges.iter().any(|hd| {
+                        let dm = ((mid.x - hd.p1.x) * hd.nx + (mid.y - hd.p1.y) * hd.ny).abs();
+                        let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                        let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                        let along_m = (mid.x - hd.p1.x) * hd.tx + (mid.y - hd.p1.y) * hd.ty;
+                        dm <= 0.35 && da <= 0.35 && db <= 0.35 && along_m >= -0.35 && along_m <= hd.len + 0.35
+                    });
+                    if is_hinge_edge {
+                        continue;
+                    }
+                }
+                let min_dist_hinge = face_hinges
+                    .iter()
+                    .map(|hd| {
+                        let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                        let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                        da.min(db)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let num_sub = if min_dist_hinge <= crease_w * 1.25 {
+                    ((seg_len / (crease_w * 0.25)).ceil() as usize).clamp(1, 10)
+                } else {
+                    // Subdivide long edges (~30 mm chunks) so Painter's-algorithm depth sorting stays crisp
+                    ((seg_len / 30.0).ceil() as usize).clamp(1, 12)
+                };
 
-            // Outward horizontal edge normal in local panel space (CCW polygon -> outward is (dy, -dx))
-            let edge_n_local = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
-            let side_n = xf.transform_dir(edge_n_local).normalized();
+                // Outward horizontal edge normal in local panel space (CCW outer -> outward, CW hole -> into hole)
+                let edge_n_local = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
+                let side_n = xf.transform_dir(edge_n_local).normalized();
 
-            let (t_start, _, _, _, _, _, _) = eval_pt(a);
-            let (t_end, _, _, _, _, _, _) = eval_pt(b);
-            mesh.outline_edges.push((t_start, t_end, false));
+                let (t_start, _, _, _, _, _, _) = eval_pt(a);
+                let (t_end, _, _, _, _, _, _) = eval_pt(b);
+                mesh.outline_edges.push((t_start, t_end, false));
 
-            for k in 0..num_sub {
-                let f0 = (k as f64) / (num_sub as f64);
-                let f1 = ((k + 1) as f64) / (num_sub as f64);
-                let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
-                let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
-                let (t0, b0, _, _, _, sh0, _) = eval_pt(p0);
-                let (t1, b1, _, _, _, sh1, _) = eval_pt(p1);
-                let e_col = apply_shade_rgb(edge_col, 0.5 * (sh0 + sh1));
+                for k in 0..num_sub {
+                    let f0 = (k as f64) / (num_sub as f64);
+                    let f1 = ((k + 1) as f64) / (num_sub as f64);
+                    let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
+                    let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
+                    let (t0, b0, _, _, _, sh0, _) = eval_pt(p0);
+                    let (t1, b1, _, _, _, sh1, _) = eval_pt(p1);
+                    let e_col = apply_shade_rgb(edge_col, 0.5 * (sh0 + sh1));
 
-                // Global vertical-flute UVs: horizontal edges show waves; vertical (Y) edges hold constant U!
-                let u0 = ((p0.x - global_min_x) / flute_wave_span_mm) as f32;
-                let u1 = ((p1.x - global_min_x) / flute_wave_span_mm) as f32;
-                let v_bot = 0.04_f32;
-                let v_top = 0.96_f32;
+                    // Global vertical-flute UVs: horizontal edges show waves; vertical (Y) edges hold constant U!
+                    let u0 = ((p0.x - global_min_x) / flute_wave_span_mm) as f32;
+                    let u1 = ((p1.x - global_min_x) / flute_wave_span_mm) as f32;
+                    let v_bot = 0.04_f32;
+                    let v_top = 0.96_f32;
 
-                mesh.tris.push(Tri3D {
-                    a: t0,
-                    b: b0,
-                    c: b1,
-                    normal: side_n,
-                    na: side_n,
-                    nb: side_n,
-                    nc: side_n,
-                    color: e_col,
-                    ao_a: sh0 as f32,
-                    ao_b: sh0 as f32,
-                    ao_c: sh1 as f32,
-                    uv_a: [u0, v_top],
-                    uv_b: [u0, v_bot],
-                    uv_c: [u1, v_bot],
-                    board_uv_a: [u0, v_top],
-                    board_uv_b: [u0, v_bot],
-                    board_uv_c: [u1, v_bot],
-                    is_base,
-                    is_exterior: false,
-                    is_edge: true,
-                    face_id: face.id,
-                });
-                mesh.tris.push(Tri3D {
-                    a: t0,
-                    b: b1,
-                    c: t1,
-                    normal: side_n,
-                    na: side_n,
-                    nb: side_n,
-                    nc: side_n,
-                    color: e_col,
-                    ao_a: sh0 as f32,
-                    ao_b: sh1 as f32,
-                    ao_c: sh1 as f32,
-                    uv_a: [u0, v_top],
-                    uv_b: [u1, v_bot],
-                    uv_c: [u1, v_top],
-                    board_uv_a: [u0, v_top],
-                    board_uv_b: [u1, v_bot],
-                    board_uv_c: [u1, v_top],
-                    is_base,
-                    is_exterior: false,
-                    is_edge: true,
-                    face_id: face.id,
-                });
+                    mesh.tris.push(Tri3D {
+                        a: t0,
+                        b: b0,
+                        c: b1,
+                        normal: side_n,
+                        na: side_n,
+                        nb: side_n,
+                        nc: side_n,
+                        color: e_col,
+                        ao_a: sh0 as f32,
+                        ao_b: sh0 as f32,
+                        ao_c: sh1 as f32,
+                        uv_a: [u0, v_top],
+                        uv_b: [u0, v_bot],
+                        uv_c: [u1, v_bot],
+                        board_uv_a: [u0, v_top],
+                        board_uv_b: [u0, v_bot],
+                        board_uv_c: [u1, v_bot],
+                        is_base,
+                        is_exterior: false,
+                        is_edge: true,
+                        face_id: face.id,
+                    });
+                    mesh.tris.push(Tri3D {
+                        a: t0,
+                        b: b1,
+                        c: t1,
+                        normal: side_n,
+                        na: side_n,
+                        nb: side_n,
+                        nc: side_n,
+                        color: e_col,
+                        ao_a: sh0 as f32,
+                        ao_b: sh1 as f32,
+                        ao_c: sh1 as f32,
+                        uv_a: [u0, v_top],
+                        uv_b: [u1, v_bot],
+                        uv_c: [u1, v_top],
+                        board_uv_a: [u0, v_top],
+                        board_uv_b: [u1, v_bot],
+                        board_uv_c: [u1, v_top],
+                        is_base,
+                        is_exterior: false,
+                        is_edge: true,
+                        face_id: face.id,
+                    });
+                }
             }
         }
     }
@@ -1754,7 +2442,7 @@ pub fn build_folded_mesh_with_options(
         mesh.radius = ((bmax - bmin).len() * 0.5).max(20.0);
         mesh.min_z = bmin.z;
     }
-    mesh.face_count = n_faces;
+    mesh.face_count = planar.solid_face_count();
     mesh.folded_count = folded_count;
     mesh
 }
@@ -1956,17 +2644,23 @@ pub fn export_animated_glb(
         .unwrap_or(0)
         .min(n_faces - 1);
 
-    // If the box has no custom fold steps and is still completely flat/cleared, default to a
-    // standard 90° assembly fold so the client viewer & Blender always receive a real 3D folding box.
+    // If the box has no custom fold steps and is still completely flat/cleared, default to our
+    // coherent multi-stage assembly fold so the client viewer & Blender receive a realistic non-intersecting 3D animation.
     let is_untouched_flat = opts.fold_tracks.is_empty()
         && opts.keyframe_tracks.is_empty()
         && opts.fold_order.is_empty()
         && opts.numbered_steps.is_empty()
         && opts.base_angles_rad.is_empty()
         && opts.manual_faces.is_some_and(|m| m.is_empty());
+    let auto_glb_steps = if is_untouched_flat {
+        plan_coherent_auto_fold_steps(planar, Some(support_root))
+    } else {
+        Vec::new()
+    };
     let eff_opts = if is_untouched_flat {
         FoldOptions {
             manual_faces: None,
+            numbered_steps: &auto_glb_steps,
             ..opts
         }
     } else {
@@ -2176,7 +2870,10 @@ pub fn export_animated_glb(
     // Build FLAT BIND-POSE geometry (centered around origin_cad) with symmetrical crease crushing
     // and smooth dual-bone skinning across every fold hinge so the outer & inner skins NEVER tear!
     for face in &planar.faces {
-        let tris_2d = triangulate_ccw(&face.polygon);
+        if face.is_hole {
+            continue;
+        }
+        let (poly_verts, tris_2d) = triangulate_ccw_with_holes(&face.polygon, &face.holes);
         if tris_2d.is_empty() {
             continue;
         }
@@ -2266,7 +2963,7 @@ pub fn export_animated_glb(
 
         let mut sub_polys: Vec<Vec<Vec2>> = tris_2d
             .into_iter()
-            .map(|[i0, i1, i2]| vec![face.polygon[i0], face.polygon[i1], face.polygon[i2]])
+            .map(|[i0, i1, i2]| vec![poly_verts[i0], poly_verts[i1], poly_verts[i2]])
             .collect();
         for hd in &face_hinges {
             let n_vec = Vec2::new(hd.nx, hd.ny);
@@ -2326,60 +3023,72 @@ pub fn export_animated_glb(
             }
         }
 
-        // Corrugated cardboard thickness walls ONLY on real cut edges & cut holes/islands
+        // Corrugated cardboard thickness walls ONLY on real cut edges & interior cutout holes
         // (NEVER on fold hinges — fold hinges stay 100% continuous and unbroken!).
-        let m = face.polygon.len();
-        for i in 0..m {
-            let a = face.polygon[i];
-            let b = face.polygon[(i + 1) % m];
-            let seg_len = a.dist(b);
-            if seg_len < 1e-4 {
-                continue;
+        let mut wall_rings: Vec<(Vec<Vec2>, bool)> = Vec::with_capacity(1 + face.holes.len());
+        wall_rings.push((face.polygon.clone(), false));
+        for hole in &face.holes {
+            let cw_hole = clean_ring_2d(hole, false);
+            if cw_hole.len() >= 3 {
+                wall_rings.push((cw_hole, true));
             }
-            let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-            let is_hinge_edge = face_hinges.iter().any(|hd| {
-                let dm = ((mid.x - hd.p1.x) * hd.nx + (mid.y - hd.p1.y) * hd.ny).abs();
-                let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
-                let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
-                let along_m = (mid.x - hd.p1.x) * hd.tx + (mid.y - hd.p1.y) * hd.ty;
-                dm <= 0.35 && da <= 0.35 && db <= 0.35 && along_m >= -0.35 && along_m <= hd.len + 0.35
-            });
-            if is_hinge_edge {
-                continue;
-            }
-            let min_dist_hinge = face_hinges
-                .iter()
-                .map(|hd| {
-                    let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
-                    let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
-                    da.min(db)
-                })
-                .fold(f64::INFINITY, f64::min);
-            let num_sub = if min_dist_hinge <= crease_w * 1.25 {
-                ((seg_len / (crease_w * 0.25)).ceil() as usize).clamp(1, 10)
-            } else {
-                1
-            };
-            let edge_n_cad = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
-            let edge_n_g = cad_vec_to_gltf(edge_n_cad, 1.0);
-            for k in 0..num_sub {
-                let f0 = (k as f64) / (num_sub as f64);
-                let f1 = ((k + 1) as f64) / (num_sub as f64);
-                let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
-                let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
-                let (t0, b0, _, _, _, sh0, j0, w0) = eval_bind(p0);
-                let (t1, b1, _, _, _, sh1, j1, w1) = eval_bind(p1);
-                let u0 = ((p0.x - global_min_x) / flute_wave_span_mm) as f32;
-                let u1 = ((p1.x - global_min_x) / flute_wave_span_mm) as f32;
-                let v_bot = 0.04_f32;
-                let v_top = 0.96_f32;
-                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
-                prim_edge.push_vert(b0, edge_n_g, [u0, v_bot], sh0, j0, w0, false);
-                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
+        }
+        for (ring, is_hole_ring) in &wall_rings {
+            let m = ring.len();
+            for i in 0..m {
+                let a = ring[i];
+                let b = ring[(i + 1) % m];
+                let seg_len = a.dist(b);
+                if seg_len < 1e-4 {
+                    continue;
+                }
+                if !*is_hole_ring {
+                    let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                    let is_hinge_edge = face_hinges.iter().any(|hd| {
+                        let dm = ((mid.x - hd.p1.x) * hd.nx + (mid.y - hd.p1.y) * hd.ny).abs();
+                        let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                        let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                        let along_m = (mid.x - hd.p1.x) * hd.tx + (mid.y - hd.p1.y) * hd.ty;
+                        dm <= 0.35 && da <= 0.35 && db <= 0.35 && along_m >= -0.35 && along_m <= hd.len + 0.35
+                    });
+                    if is_hinge_edge {
+                        continue;
+                    }
+                }
+                let min_dist_hinge = face_hinges
+                    .iter()
+                    .map(|hd| {
+                        let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                        let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                        da.min(db)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let num_sub = if min_dist_hinge <= crease_w * 1.25 {
+                    ((seg_len / (crease_w * 0.25)).ceil() as usize).clamp(1, 10)
+                } else {
+                    1
+                };
+                let edge_n_cad = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
+                let edge_n_g = cad_vec_to_gltf(edge_n_cad, 1.0);
+                for k in 0..num_sub {
+                    let f0 = (k as f64) / (num_sub as f64);
+                    let f1 = ((k + 1) as f64) / (num_sub as f64);
+                    let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
+                    let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
+                    let (t0, b0, _, _, _, sh0, j0, w0) = eval_bind(p0);
+                    let (t1, b1, _, _, _, sh1, j1, w1) = eval_bind(p1);
+                    let u0 = ((p0.x - global_min_x) / flute_wave_span_mm) as f32;
+                    let u1 = ((p1.x - global_min_x) / flute_wave_span_mm) as f32;
+                    let v_bot = 0.04_f32;
+                    let v_top = 0.96_f32;
+                    prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
+                    prim_edge.push_vert(b0, edge_n_g, [u0, v_bot], sh0, j0, w0, false);
+                    prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
 
-                prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
-                prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
-                prim_edge.push_vert(t1, edge_n_g, [u1, v_top], sh1, j1, w1, false);
+                    prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
+                    prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
+                    prim_edge.push_vert(t1, edge_n_g, [u1, v_top], sh1, j1, w1, false);
+                }
             }
         }
     }
@@ -4286,5 +4995,234 @@ mod tests {
         assert!((deg_of(1.00, flaps[2]) - 90.0).abs() < 1e-3);
         assert!(deg_of(1.00, flaps[3]).abs() < 1e-3);
         assert!(deg_of(1.00, base_id).abs() < 1e-3);
+    }
+
+    #[test]
+    fn interior_and_crease_straddling_holes_have_no_cardboard_in_3d() {
+        // 1. Strictly interior window hole inside a hinged tray's BASE
+        let mut doc = crate::templates::generate_tray(&crate::templates::TrayParams::default());
+        let g0 = crate::planar::build_planar_graph(&doc, None);
+        let base_c = g0.faces[g0.base_face_id.unwrap()].centroid;
+        // Cut a 40x40 mm square window strictly inside BASE
+        let hw = 20.0;
+        let pts = [
+            Vec2::new(base_c.x - hw, base_c.y - hw),
+            Vec2::new(base_c.x + hw, base_c.y - hw),
+            Vec2::new(base_c.x + hw, base_c.y + hw),
+            Vec2::new(base_c.x - hw, base_c.y + hw),
+        ];
+        for i in 0..4 {
+            doc.add_segment(pts[i], pts[(i + 1) % 4], crate::model::StrokeKind::Cut, None, None);
+        }
+        let g = crate::planar::build_planar_graph(&doc, Some(Vec2::new(base_c.x - 45.0, base_c.y)));
+        let base_face = &g.faces[g.base_face_id.unwrap()];
+        assert_eq!(base_face.holes.len(), 1, "BASE must record the interior window as a hole");
+        assert!(g.faces.iter().any(|f| f.is_hole), "Window face must be flagged is_hole=true");
+        assert!(g.face_at_point(base_c).is_none(), "Point inside hole must not hit cardboard");
+
+        let mesh = build_folded_mesh_with_options(
+            &g,
+            0.0,
+            2.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions::default(),
+        );
+        // Verify triangulated area equals BASE area minus the 40x40 = 1600 mm² hole!
+        let (verts_h, tris_h) = triangulate_ccw_with_holes(&base_face.polygon, &base_face.holes);
+        let tri_area: f64 = tris_h
+            .iter()
+            .map(|&[i0, i1, i2]| 0.5 * tri_cross_2d(verts_h[i0], verts_h[i1], verts_h[i2]).abs())
+            .sum();
+        assert!(
+            (tri_area - (base_face.area_mm2 - 1600.0)).abs() < 1.0,
+            "Triangulated area with hole must equal BASE - 1600 mm² ({}), got {tri_area:.2}",
+            base_face.area_mm2 - 1600.0
+        );
+
+        // No non-degenerate top/bottom cardboard triangle may cover the hole center!
+        let bad_tri = mesh.tris.iter().find(|t| {
+            if t.is_edge {
+                return false;
+            }
+            let a = Vec2::new(t.a.x, t.a.y);
+            let b = Vec2::new(t.b.x, t.b.y);
+            let c = Vec2::new(t.c.x, t.c.y);
+            tri_cross_2d(a, b, c).abs() > 1e-4 && pt_in_tri_2d(base_c, a, b, c)
+        });
+        assert!(
+            bad_tri.is_none(),
+            "3D mesh must NOT place any cardboard triangles across an interior cutout hole! bad_tri={bad_tri:?}"
+        );
+
+        // 2. Boundary-touching / crease-straddling locking slot (like A4/A5 in #150010)
+        let mut slot_doc = crate::model::Document::new();
+        // Two 100x100 panels joined by a vertical Fold at x=100, with a 6x20 Cut slot straddling x=100 at y=40..60
+        slot_doc.add_segment(Vec2::new(0.0, 0.0), Vec2::new(200.0, 0.0), crate::model::StrokeKind::Cut, None, None);
+        slot_doc.add_segment(Vec2::new(200.0, 0.0), Vec2::new(200.0, 100.0), crate::model::StrokeKind::Cut, None, None);
+        slot_doc.add_segment(Vec2::new(200.0, 100.0), Vec2::new(0.0, 100.0), crate::model::StrokeKind::Cut, None, None);
+        slot_doc.add_segment(Vec2::new(0.0, 100.0), Vec2::new(0.0, 0.0), crate::model::StrokeKind::Cut, None, None);
+        // Crease split around the slot y=40..60
+        slot_doc.add_segment(Vec2::new(100.0, 0.0), Vec2::new(100.0, 40.0), crate::model::StrokeKind::Fold, None, None);
+        slot_doc.add_segment(Vec2::new(100.0, 60.0), Vec2::new(100.0, 100.0), crate::model::StrokeKind::Fold, None, None);
+        // Cut-only slot straddling x=100 (x=97..103, y=40..60)
+        slot_doc.add_segment(Vec2::new(97.0, 40.0), Vec2::new(103.0, 40.0), crate::model::StrokeKind::Cut, None, None);
+        slot_doc.add_segment(Vec2::new(103.0, 40.0), Vec2::new(103.0, 60.0), crate::model::StrokeKind::Cut, None, None);
+        slot_doc.add_segment(Vec2::new(103.0, 60.0), Vec2::new(97.0, 60.0), crate::model::StrokeKind::Cut, None, None);
+        slot_doc.add_segment(Vec2::new(97.0, 60.0), Vec2::new(97.0, 40.0), crate::model::StrokeKind::Cut, None, None);
+
+        let gs = crate::planar::build_planar_graph(&slot_doc, None);
+        assert_eq!(gs.solid_face_count(), 2, "Only the 2 panels are solid; the slot must be a hole");
+        let slot_center = Vec2::new(100.0, 50.0);
+        assert!(gs.face_at_point(slot_center).is_none(), "Crease-straddling slot must not be a solid face");
+
+        let slot_mesh = build_folded_mesh_with_options(
+            &gs,
+            0.0,
+            2.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions::default(),
+        );
+        let hits_slot = slot_mesh.tris.iter().any(|t| {
+            if t.is_edge {
+                return false;
+            }
+            let a = Vec2::new(t.a.x, t.a.y);
+            let b = Vec2::new(t.b.x, t.b.y);
+            let c = Vec2::new(t.c.x, t.c.y);
+            tri_cross_2d(a, b, c).abs() > 1e-4 && pt_in_tri_2d(slot_center, a, b, c)
+        });
+        assert!(
+            !hits_slot,
+            "3D mesh must NOT render cardboard inside a crease-straddling locking slot!"
+        );
+    }
+
+    #[test]
+    fn coherent_auto_fold_stages_respect_packaging_physics_across_box_types() {
+        // 1. B1 American box (asymmetric L=300, W=200): body walls -> minor short flaps -> major wide flaps
+        let b1_doc = crate::templates::generate_b1_box(&crate::templates::B1Params {
+            length_mm: 300.0,
+            width_mm: 200.0,
+            height_mm: 150.0,
+            ..Default::default()
+        });
+        let b1_g = crate::planar::build_planar_graph(&b1_doc, None);
+        let b1_steps = plan_coherent_auto_fold_steps(&b1_g, b1_g.base_face_id);
+        let b1_max_stage = b1_steps.iter().map(|&(_, s)| s).max().unwrap_or(0);
+        assert!(
+            b1_max_stage >= 3,
+            "B1 must fold coherently in >= 3 sequential stages (body -> minor flaps -> major flaps), got {b1_max_stage}"
+        );
+        // Verify narrow end flaps fold STRICTLY before wide end flaps
+        let b1_base = b1_g.base_face_id.unwrap();
+        let b1_by = b1_g.faces[b1_base].centroid.y;
+        let b1_stage_of = |fid: usize| b1_steps.iter().find(|&&(f, _)| f == fid).map(|&(_, s)| s);
+        let mut minor_stages = Vec::new();
+        let mut major_stages = Vec::new();
+        for f in &b1_g.faces {
+            if f.is_hole || f.id == b1_base {
+                continue;
+            }
+            if (f.centroid.y - b1_by).abs() > 40.0 {
+                let fw = f.bbox_max.x - f.bbox_min.x;
+                if let Some(st) = b1_stage_of(f.id) {
+                    if fw < 240.0 {
+                        minor_stages.push(st);
+                    } else {
+                        major_stages.push(st);
+                    }
+                }
+            }
+        }
+        assert!(!minor_stages.is_empty() && !major_stages.is_empty());
+        assert!(
+            minor_stages.iter().copied().max().unwrap() < major_stages.iter().copied().min().unwrap(),
+            "B1 minor dust flaps ({minor_stages:?}) must fold strictly BEFORE major outer flaps ({major_stages:?})"
+        );
+
+        // 2. Tuck Box (Estuche): body -> dust flaps -> main lids -> tuck tongues
+        let tuck_doc = crate::templates::generate_tuck_box(&crate::templates::TuckBoxParams::default());
+        let tuck_g = crate::planar::build_planar_graph(&tuck_doc, None);
+        let tuck_steps = plan_coherent_auto_fold_steps(&tuck_g, tuck_g.base_face_id);
+        let tuck_max_stage = tuck_steps.iter().map(|&(_, s)| s).max().unwrap_or(0);
+        assert!(
+            tuck_max_stage >= 4,
+            "Tuck box must fold in >= 4 stages (body -> dust flaps -> lids -> tuck tongues), got {tuck_max_stage}"
+        );
+
+        // 3. Tray with corner flaps: primary walls -> corner flaps -> secondary walls
+        let tray_doc = crate::templates::generate_tray(&crate::templates::TrayParams::default());
+        let tray_g = crate::planar::build_planar_graph(&tray_doc, None);
+        let tray_steps = plan_coherent_auto_fold_steps(&tray_g, tray_g.base_face_id);
+        let tray_max_stage = tray_steps.iter().map(|&(_, s)| s).max().unwrap_or(0);
+        assert!(
+            tray_max_stage >= 3,
+            "Tray with corner flaps must fold in >= 3 stages (primary walls -> corner flaps -> side walls), got {tray_max_stage}"
+        );
+
+        // 4. Mailer / FEFCO 0427 (like #150010):
+        // BASE (300x200) + Front wall + 2 corner flaps + Back wall + 2 corner flaps
+        // + Left/Right outer wall -> narrow top rail -> inner locking wall
+        // + Top lid (on Back wall) -> 2 side dust wings + Front tuck -> 2 tuck tabs
+        let mut mdoc = crate::model::Document::new();
+        let mut rect = |x0: f64, y0: f64, x1: f64, y1: f64, b: crate::model::StrokeKind, t: crate::model::StrokeKind, l: crate::model::StrokeKind, r: crate::model::StrokeKind| {
+            mdoc.add_segment(Vec2::new(x0, y0), Vec2::new(x1, y0), b, None, None);
+            mdoc.add_segment(Vec2::new(x0, y1), Vec2::new(x1, y1), t, None, None);
+            mdoc.add_segment(Vec2::new(x0, y0), Vec2::new(x0, y1), l, None, None);
+            mdoc.add_segment(Vec2::new(x1, y0), Vec2::new(x1, y1), r, None, None);
+        };
+        use crate::model::StrokeKind::{Cut, Fold};
+        // BASE: 0..300, 0..200
+        rect(0.0, 0.0, 300.0, 200.0, Fold, Fold, Fold, Fold);
+        // Front wall: 0..300, -60..0 + left/right corner flaps (-50..0 and 300..350)
+        rect(0.0, -60.0, 300.0, 0.0, Cut, Fold, Fold, Fold);
+        rect(-50.0, -60.0, 0.0, -2.0, Cut, Cut, Cut, Fold);
+        rect(300.0, -60.0, 350.0, -2.0, Cut, Cut, Fold, Cut);
+        // Back wall: 0..300, 200..260 + left/right corner flaps
+        rect(0.0, 200.0, 300.0, 260.0, Fold, Fold, Fold, Fold);
+        rect(-50.0, 202.0, 0.0, 260.0, Cut, Cut, Cut, Fold);
+        rect(300.0, 202.0, 350.0, 260.0, Cut, Cut, Fold, Cut);
+        // Left double-wall: outer (-60..0), rail (-65..-60), inner (-123..-65)
+        rect(-60.0, 0.0, 0.0, 200.0, Cut, Cut, Fold, Fold);
+        rect(-65.0, 0.0, -60.0, 200.0, Cut, Cut, Fold, Fold);
+        rect(-123.0, 0.0, -65.0, 200.0, Cut, Cut, Cut, Fold);
+        // Right double-wall: outer (300..360), rail (360..365), inner (365..423)
+        rect(300.0, 0.0, 360.0, 200.0, Cut, Cut, Fold, Fold);
+        rect(360.0, 0.0, 365.0, 200.0, Cut, Cut, Fold, Fold);
+        rect(365.0, 0.0, 423.0, 200.0, Cut, Cut, Fold, Cut);
+        // Top lid on Back wall (0..300, 260..460) + side dust wings + front tuck (260+200..520) + tuck tabs
+        rect(0.0, 260.0, 300.0, 460.0, Fold, Fold, Fold, Fold);
+        rect(-55.0, 262.0, 0.0, 458.0, Cut, Cut, Cut, Fold);
+        rect(300.0, 262.0, 355.0, 458.0, Cut, Cut, Fold, Cut);
+        rect(0.0, 460.0, 300.0, 520.0, Fold, Cut, Fold, Fold);
+        rect(-40.0, 462.0, 0.0, 520.0, Cut, Cut, Cut, Fold);
+        rect(300.0, 462.0, 340.0, 520.0, Cut, Cut, Fold, Cut);
+
+        let mg = crate::planar::build_planar_graph(&mdoc, Some(Vec2::new(150.0, 100.0)));
+        let msteps = plan_coherent_auto_fold_steps(&mg, mg.base_face_id);
+        let stage_at = |x: f64, y: f64| -> usize {
+            let fid = mg.face_at_point(Vec2::new(x, y)).expect("face at pt");
+            msteps.iter().find(|&&(f, _)| f == fid).map(|&(_, s)| s).expect("assigned stage")
+        };
+        let st_front = stage_at(150.0, -30.0);
+        let st_corner = stage_at(-25.0, -30.0);
+        let st_side_outer = stage_at(-30.0, 100.0);
+        let st_side_rail = stage_at(-62.5, 100.0);
+        let st_side_inner = stage_at(-90.0, 100.0);
+        let st_lid_wing = stage_at(-25.0, 360.0);
+        let st_lid = stage_at(150.0, 360.0);
+        let st_tuck_tab = stage_at(-20.0, 490.0);
+        let st_tuck = stage_at(150.0, 490.0);
+        assert!(
+            st_front < st_corner
+                && st_corner < st_side_outer
+                && st_side_outer < st_side_rail
+                && st_side_rail < st_side_inner
+                && st_side_inner < st_lid_wing
+                && st_lid_wing < st_lid
+                && st_lid < st_tuck_tab
+                && st_tuck_tab < st_tuck,
+            "Mailer #150010 folding order must be strictly coherent without self-intersection: front={st_front}, corner={st_corner}, side_outer={st_side_outer}, rail={st_side_rail}, inner={st_side_inner}, lid_wing={st_lid_wing}, lid={st_lid}, tuck_tab={st_tuck_tab}, tuck={st_tuck}"
+        );
     }
 }

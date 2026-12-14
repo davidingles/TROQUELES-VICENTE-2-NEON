@@ -48,6 +48,11 @@ pub struct PlanarFace {
     pub id: usize,
     pub label: String,
     pub polygon: Vec<Vec2>,
+    /// Interior cutout loops (windows, handles, vents) strictly enclosed inside this face (no cardboard!).
+    pub holes: Vec<Vec<Vec2>>,
+    /// True if this closed region is a punched-out hole / waste island ("ojo / hembra / ventana")
+    /// bounded purely by Cut edges — it has NO cardboard in 2D fills or 3D meshes and is NOT foldable.
+    pub is_hole: bool,
     pub area_mm2: f64,
     pub centroid: Vec2,
     pub bbox_min: Vec2,
@@ -107,17 +112,29 @@ impl PlanarGraph {
         *self = build_planar_graph_with_options(doc, preferred_base_pt, auto_pick_base);
     }
 
+    pub fn solid_face_count(&self) -> usize {
+        self.faces.iter().filter(|f| !f.is_hole).count()
+    }
+
     fn best_base(&self) -> Option<usize> {
         let mut degree = vec![0usize; self.faces.len()];
         for hinge in &self.hinges {
             degree[hinge.face_a] += 1;
             degree[hinge.face_b] += 1;
         }
-        let max_area = self.faces.iter().map(|f| f.area_mm2).fold(1.0_f64, f64::max);
+        let max_area = self
+            .faces
+            .iter()
+            .filter(|f| !f.is_hole)
+            .map(|f| f.area_mm2)
+            .fold(1.0_f64, f64::max);
         let max_degree = degree.iter().copied().max().unwrap_or(1).max(1) as f64;
         let mut best = None;
         let mut best_score = -1.0;
         for face in &self.faces {
+            if face.is_hole {
+                continue;
+            }
             let score = 0.55 * degree[face.id] as f64 / max_degree + 0.45 * face.area_mm2 / max_area;
             if score > best_score {
                 best = Some(face.id);
@@ -135,15 +152,17 @@ impl PlanarGraph {
     }
 
     pub fn face_at_point(&self, pt: Vec2) -> Option<usize> {
-        // Check smaller faces first in case of nested cutouts
+        // Check smaller solid faces first, excluding punched-out holes and interior cutout islands
         self.faces
             .iter()
             .filter(|f| {
-                pt.x >= f.bbox_min.x
+                !f.is_hole
+                    && pt.x >= f.bbox_min.x
                     && pt.x <= f.bbox_max.x
                     && pt.y >= f.bbox_min.y
                     && pt.y <= f.bbox_max.y
                     && point_in_polygon(pt, &f.polygon)
+                    && !f.holes.iter().any(|h| point_in_polygon(pt, h))
             })
             .min_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
             .map(|f| f.id)
@@ -153,9 +172,19 @@ impl PlanarGraph {
         if self.faces.is_empty() {
             return;
         }
+        for f in &mut self.faces {
+            if f.is_hole {
+                f.label.clear();
+            }
+        }
 
-        // 1. Group faces into horizontal bands (rows) by vertical overlap (top to bottom: +Y -> -Y)
-        let mut order: Vec<usize> = (0..self.faces.len()).collect();
+        // 1. Group solid (non-hole) faces into horizontal bands (rows) by vertical overlap (top to bottom: +Y -> -Y)
+        let mut order: Vec<usize> = (0..self.faces.len())
+            .filter(|&i| !self.faces[i].is_hole)
+            .collect();
+        if order.is_empty() {
+            return;
+        }
         order.sort_by(|&a, &b| {
             let ca = self.faces[a].centroid;
             let cb = self.faces[b].centroid;
@@ -586,6 +615,7 @@ pub fn build_planar_graph_with_options(
     let mut visited = vec![false; num_he];
     let mut he_face: Vec<Option<usize>> = vec![None; num_he];
     let mut faces: Vec<PlanarFace> = Vec::new();
+    let mut face_cycle_hes: Vec<Vec<usize>> = Vec::new();
 
     for start_he in 0..num_he {
         if visited[start_he] {
@@ -648,11 +678,14 @@ pub fn build_planar_graph_with_options(
             id: face_id,
             label: format!("A{}", face_id + 1),
             polygon: poly,
+            holes: Vec::new(),
+            is_hole: false,
             area_mm2: signed_area,
             centroid,
             bbox_min: bmin,
             bbox_max: bmax,
         });
+        face_cycle_hes.push(cycle_hes);
     }
 
     // 5. Extract fold hinges (Fold edges shared by two distinct faces)
@@ -675,6 +708,122 @@ pub fn build_planar_graph_with_options(
                     face_b: b,
                     length_mm: p1.dist(p2),
                 });
+            }
+        }
+    }
+
+    // 5b. Detect punched-out holes / cutout waste islands ("agujeros / islas / hembras / ventanas"):
+    //     These regions are bounded 100% by Cut edges (zero fold hinges) and have NO cardboard.
+    if !faces.is_empty() {
+        let nf = faces.len();
+        let mut has_hinge = vec![false; nf];
+        for h in &hinges {
+            if h.face_a < nf {
+                has_hinge[h.face_a] = true;
+            }
+            if h.face_b < nf {
+                has_hinge[h.face_b] = true;
+            }
+        }
+        let any_hinged = has_hinge.iter().any(|&v| v);
+
+        // Rule H1: Strictly interior cutout islands (windows, carrying handles, vent circles/slots)
+        // enclosed inside a larger face without sharing DCEL boundary edges.
+        let mut parent_enclosing: Vec<Option<usize>> = vec![None; nf];
+        let mut nesting_depth = vec![0usize; nf];
+        for i in 0..nf {
+            if has_hinge[i] {
+                continue;
+            }
+            let fi = &faces[i];
+            let mut best_parent: Option<(usize, f64)> = None;
+            let mut depth = 0usize;
+            for j in 0..nf {
+                if i == j {
+                    continue;
+                }
+                let fj = &faces[j];
+                if fj.area_mm2 <= fi.area_mm2 * 1.02 {
+                    continue;
+                }
+                if fi.bbox_min.x < fj.bbox_min.x - WELD_EPS
+                    || fi.bbox_max.x > fj.bbox_max.x + WELD_EPS
+                    || fi.bbox_min.y < fj.bbox_min.y - WELD_EPS
+                    || fi.bbox_max.y > fj.bbox_max.y + WELD_EPS
+                {
+                    continue;
+                }
+                // Ensure face i does not share a boundary edge with j (boundary-touching slots are handled by H2)
+                let shares_edge = face_cycle_hes[i]
+                    .iter()
+                    .any(|&he| he_face[he ^ 1] == Some(j));
+                if shares_edge {
+                    continue;
+                }
+                if point_in_polygon(fi.centroid, &fj.polygon) {
+                    depth += 1;
+                    if best_parent.map_or(true, |(_, a)| fj.area_mm2 < a) {
+                        best_parent = Some((j, fj.area_mm2));
+                    }
+                }
+            }
+            nesting_depth[i] = depth;
+            parent_enclosing[i] = best_parent.map(|(j, _)| j);
+        }
+
+        for i in 0..nf {
+            if nesting_depth[i] % 2 == 1 {
+                faces[i].is_hole = true;
+                if let Some(p_idx) = parent_enclosing[i] {
+                    let hole_poly = faces[i].polygon.clone();
+                    faces[p_idx].holes.push(hole_poly);
+                }
+            }
+        }
+
+        // Rule H2: Boundary-touching / crease-straddling cut-only holes ("hembras / ojos / ranuras",
+        // e.g. locking slots on the crease between BASE and side walls in #150010).
+        // They have 0 fold hinges, share Cut edges with hinged cardboard panels, and have little/no free exterior.
+        if any_hinged {
+            loop {
+                let mut changed = false;
+                for i in 0..nf {
+                    if has_hinge[i] || faces[i].is_hole {
+                        continue;
+                    }
+                    let mut total_perim = 0.0_f64;
+                    let mut ext_len = 0.0_f64;
+                    let mut shared_with_solid_or_hole = 0.0_f64;
+                    let mut touches_hinged_or_hole = false;
+                    let mut max_neighbor_area = 0.0_f64;
+                    for &he in &face_cycle_hes[i] {
+                        let len = verts[he_from[he]].dist(verts[he_to[he]]);
+                        total_perim += len;
+                        match he_face[he ^ 1] {
+                            None => ext_len += len,
+                            Some(other) if other != i => {
+                                if has_hinge[other] || faces[other].is_hole {
+                                    touches_hinged_or_hole = true;
+                                    shared_with_solid_or_hole += len;
+                                    max_neighbor_area = max_neighbor_area.max(faces[other].area_mm2);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if total_perim > 1e-6
+                        && touches_hinged_or_hole
+                        && (ext_len / total_perim <= 0.45
+                            || shared_with_solid_or_hole / total_perim >= 0.55)
+                        && faces[i].area_mm2 < max_neighbor_area * 0.85
+                    {
+                        faces[i].is_hole = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
             }
         }
     }

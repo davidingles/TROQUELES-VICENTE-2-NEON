@@ -207,6 +207,16 @@ fn imported_tray_folds_from_cached_2d_and_preserves_manual_reset() {
             .fold(0.0, f64::max)
     };
     assert!(app.planar.base_face_id.is_some());
+    // By default, 3D has NO automatic animation: even at fold_progress = 1.0 the tray stays flat!
+    assert!(
+        height(&app) < 3.0,
+        "By default 3D must stay flat without automatic animation, got Z = {}",
+        height(&app)
+    );
+    // Explicitly triggering 'Animación automática' activates coherent folding to 90°!
+    app.action_auto_animate_3d();
+    app.fold_progress = 1.0;
+    app.ensure_mesh_3d();
     assert!((49.0..53.0).contains(&height(&app)), "Z = {}", height(&app));
     app.action_reset_total_3d();
     app.fold_progress = 1.0;

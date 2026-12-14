@@ -794,48 +794,9 @@ impl ArtworkOverlay {
         // adjacent faces are disjoint, and a cutout hole inside a face IS a separate face ONLY if closed
         // by Cut edges with 0 fold hinges and completely enclosed inside a parent face!).
         if let Some(fill_rgba) = self.board_fill {
-            // Identify interior cutout/island faces (faces with 0 hinges whose centroid lies inside
-            // the outer hull of another face, OR faces that have no fold hinges when there are hinged faces).
-            let mut has_hinge = vec![false; planar.faces.len()];
-            for h in &planar.hinges {
-                if h.face_a < has_hinge.len() {
-                    has_hinge[h.face_a] = true;
-                }
-                if h.face_b < has_hinge.len() {
-                    has_hinge[h.face_b] = true;
-                }
-            }
-            let any_hinged = has_hinge.iter().any(|&v| v);
-            let mut is_island_hole = vec![false; planar.faces.len()];
-            if any_hinged {
-                for (i, f) in planar.faces.iter().enumerate() {
-                    if !has_hinge[i] {
-                        // A face with 0 fold hinges inside a hinged dieline is a cutout/window/island!
-                        // Check if it lies inside the overall bbox of hinged faces.
-                        let mut inside_other = false;
-                        for (j, other) in planar.faces.iter().enumerate() {
-                            if i != j
-                                && has_hinge[j]
-                                && f.bbox_min.x >= other.bbox_min.x - 1.0
-                                && f.bbox_max.x <= other.bbox_max.x + 1.0
-                                && f.bbox_min.y >= other.bbox_min.y - 1.0
-                                && f.bbox_max.y <= other.bbox_max.y + 1.0
-                                && f.area_mm2 < other.area_mm2 * 0.9
-                            {
-                                inside_other = true;
-                                break;
-                            }
-                        }
-                        if inside_other {
-                            is_island_hole[i] = true;
-                        }
-                    }
-                }
-            }
-
             // Rasterize every solid (non-hole) face polygon in pixel space using scanline fill
-            for (i, face) in planar.faces.iter().enumerate() {
-                if is_island_hole[i] || face.polygon.len() < 3 {
+            for face in &planar.faces {
+                if face.is_hole || face.polygon.len() < 3 {
                     continue;
                 }
                 let poly_px: Vec<(f64, f64)> = face
@@ -878,8 +839,8 @@ impl ArtworkOverlay {
                 }
             }
             // Punch out any detected island holes explicitly
-            for (i, face) in planar.faces.iter().enumerate() {
-                if !is_island_hole[i] || face.polygon.len() < 3 {
+            for face in &planar.faces {
+                if !face.is_hole || face.polygon.len() < 3 {
                     continue;
                 }
                 let poly_px: Vec<(f64, f64)> = face
@@ -1459,41 +1420,16 @@ pub fn draw_artwork_underlay(
     );
     let p = painter.with_clip_rect(draw_rect);
 
-    // Layer 1: Crisp island-aware cardboard / white fill inside planar.faces
+    // Layer 1: Crisp island-aware cardboard / white fill inside solid planar.faces (respecting holes!)
     if let Some(fill_rgba) = art.board_fill {
-        let mut has_hinge = vec![false; planar.faces.len()];
-        for h in &planar.hinges {
-            if h.face_a < has_hinge.len() {
-                has_hinge[h.face_a] = true;
-            }
-            if h.face_b < has_hinge.len() {
-                has_hinge[h.face_b] = true;
-            }
-        }
-        let any_hinged = has_hinge.iter().any(|&v| v);
         let fill_col = Color32::from_rgba_unmultiplied(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
         let mut fill_mesh = egui::Mesh::default();
-        for (i, face) in planar.faces.iter().enumerate() {
-            if face.polygon.len() < 3 {
+        for face in &planar.faces {
+            if face.is_hole || face.polygon.len() < 3 {
                 continue;
             }
-            if any_hinged && !has_hinge[i] {
-                let inside_other = planar.faces.iter().enumerate().any(|(j, other)| {
-                    i != j
-                        && has_hinge[j]
-                        && face.bbox_min.x >= other.bbox_min.x - 1.0
-                        && face.bbox_max.x <= other.bbox_max.x + 1.0
-                        && face.bbox_min.y >= other.bbox_min.y - 1.0
-                        && face.bbox_max.y <= other.bbox_max.y + 1.0
-                        && face.area_mm2 < other.area_mm2 * 0.9
-                });
-                if inside_other {
-                    continue;
-                }
-            }
-            let tris = triangulate_2d_earclip(&face.polygon);
-            let spts: Vec<Pos2> = face
-                .polygon
+            let (verts, tris) = crate::fold_3d::triangulate_ccw_with_holes(&face.polygon, &face.holes);
+            let spts: Vec<Pos2> = verts
                 .iter()
                 .map(|&pt| cam.world_to_screen(canvas_rect, pt))
                 .collect();
@@ -3027,6 +2963,9 @@ pub fn draw_planar_overlay(
     // 1. Face tints (BASE in translucent cyan-blue, explicit APOYO in indigo, hovered pick in bright highlight)
     if show_faces {
         for face in &planar.faces {
+            if face.is_hole {
+                continue;
+            }
             let pts: Vec<Pos2> = face
                 .polygon
                 .iter()
@@ -3045,7 +2984,26 @@ pub fn draw_planar_overlay(
             } else {
                 Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 16)
             };
-            draw_filled_polygon(&p, &pts, fill);
+            if face.holes.is_empty() {
+                draw_filled_polygon(&p, &pts, fill);
+            } else {
+                let (verts, tris) = crate::fold_3d::triangulate_ccw_with_holes(&face.polygon, &face.holes);
+                let spts: Vec<Pos2> = verts
+                    .iter()
+                    .map(|&v| cam.world_to_screen(canvas_rect, v))
+                    .collect();
+                let mut mesh = egui::Mesh::default();
+                for [i0, i1, i2] in tris {
+                    let base = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(spts[i0], fill);
+                    mesh.colored_vertex(spts[i1], fill);
+                    mesh.colored_vertex(spts[i2], fill);
+                    mesh.add_triangle(base, base + 1, base + 2);
+                }
+                if !mesh.indices.is_empty() {
+                    p.add(egui::Shape::mesh(mesh));
+                }
+            }
             if (is_hovered || is_support) && pts.len() >= 3 {
                 let stroke = if is_hovered {
                     Stroke::new(2.0_f32, Color32::from_rgb(0xa5, 0xb4, 0xfc))
@@ -3059,9 +3017,12 @@ pub fn draw_planar_overlay(
         }
     }
 
-    // 2. Area names (BASE, APOYO, A1, A2...)
+    // 2. Area names (BASE, APOYO, A1, A2... — never label punched-out holes!)
     if show_area_names {
         for face in &planar.faces {
+            if face.is_hole {
+                continue;
+            }
             let c = cam.world_to_screen(canvas_rect, face.centroid);
             if !draw_rect.contains(c) {
                 continue;

@@ -592,7 +592,7 @@ pub fn detect_existing_side_locks(planar: &PlanarGraph) -> Vec<SideLockStrip> {
     let find_outer_flap = |is_horizontal: bool, outward_sign: f64| -> Option<&PlanarFace> {
         let mut best: Option<&PlanarFace> = None;
         for f in &planar.faces {
-            if f.id == base.id {
+            if f.id == base.id || f.is_hole {
                 continue;
             }
             let fw = f.bbox_max.x - f.bbox_min.x;

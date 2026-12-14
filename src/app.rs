@@ -1121,7 +1121,7 @@ impl Default for CadApp {
             selected_keyframes: Vec::new(),
             fold_undo_stack: Vec::new(),
             fold_redo_stack: Vec::new(),
-            animation_cleared: false,
+            animation_cleared: true,
             cached_mesh_3d: FoldedMesh3D::default(),
             mesh_3d_key: u64::MAX,
             show_b1_modal: false,
@@ -9252,9 +9252,9 @@ public class MapiHelper {{\n\
         self.fold_progress = 0.0;
         self.fold_animating = false;
         self.fold_auto_finish = false;
-        // A newly opened dieline uses all creases. Only an explicit manual
-        // reset or axis selection should restrict the list of moving faces.
-        self.animation_cleared = false;
+        // By default, 3D has NO automatic animation until the user explicitly clicks
+        // 'Animación automática' or defines folds via 'Numerar dobleces' / 'Orden de doblado' / 'Doblado manual'.
+        self.animation_cleared = true;
     }
 
     fn fold_snapshot(&self) -> FoldStateSnapshot {
@@ -9723,7 +9723,7 @@ public class MapiHelper {{\n\
         };
         let prev_base = self.resolve_base_fold_angles();
         let max_caps = self.resolve_max_caps();
-        let numbered_steps = self.resolve_numbered_steps();
+        let numbered_steps = self.effective_numbered_steps(support_root);
         fold_3d::compute_current_face_angles(
             &self.planar,
             self.fold_progress,
@@ -10237,6 +10237,10 @@ public class MapiHelper {{\n\
         let Some(face) = self.planar.faces.get(fid) else {
             return false;
         };
+        if face.is_hole {
+            self.status = "Esa zona es un agujero sin cartón y no se dobla.".into();
+            return false;
+        }
         let centroid = face.centroid;
         let lbl = face.label.clone();
         self.push_fold_undo();
@@ -10293,6 +10297,53 @@ public class MapiHelper {{\n\
         self.fold_animating = false;
         self.status = "Todos los números de doblado borrados.".into();
         true
+    }
+
+    fn effective_numbered_steps(&self, support_root: Option<usize>) -> Vec<(usize, usize)> {
+        let user_numbered = self.resolve_numbered_steps();
+        if !user_numbered.is_empty() {
+            return user_numbered;
+        }
+        if !self.animation_cleared
+            && self.fold_tracks.is_empty()
+            && self.fold_order_pts.is_empty()
+            && !self.manual_fold_enabled
+        {
+            return fold_3d::plan_coherent_auto_fold_steps(&self.planar, support_root);
+        }
+        Vec::new()
+    }
+
+    fn action_auto_animate_3d(&mut self) {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
+        self.push_fold_undo();
+        self.animation_cleared = false;
+        self.numbered_fold_pts.clear();
+        self.fold_order_pts.clear();
+        self.manual_fold_enabled = false;
+        self.manual_fold_pts.clear();
+        self.base_fold_angles_pts.clear();
+        self.fold_tracks.clear();
+        self.fold_max_caps_pts.clear();
+        self.selected_fold_track = None;
+        self.selected_keyframes.clear();
+        self.fold_pick_mode = FoldPickMode::None;
+        if self.fold_progress >= 0.99 {
+            self.fold_progress = 0.0;
+        }
+        self.fold_anim_dir = 1.0;
+        self.fold_auto_finish = true;
+        self.fold_animating = true;
+        if self.view_mode == ViewMode::Mode2D {
+            self.view_mode = ViewMode::Split;
+        }
+        let steps = fold_3d::plan_coherent_auto_fold_steps(&self.planar, self.effective_support_face_id());
+        let stage_count = steps.iter().map(|&(_, s)| s).max().unwrap_or(1);
+        self.ensure_mesh_3d();
+        self.status = format!(
+            "Animación automática coherente ({stage_count} fase(s) sin colisiones): montando el troquel hasta 90°..."
+        );
     }
 
     fn current_3d_pick_banner(&self) -> Option<&'static str> {
@@ -10447,7 +10498,7 @@ public class MapiHelper {{\n\
         self.planar.ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
         let support_root = self.effective_support_face_id();
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
-        let numbered_steps = self.resolve_numbered_steps();
+        let numbered_steps = self.effective_numbered_steps(support_root);
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
         let resolved_kfs = self.resolve_keyframe_tracks();
         let manual_ids_vec = if self.animation_cleared {
@@ -10567,7 +10618,7 @@ public class MapiHelper {{\n\
         }
         let support_root = self.effective_support_face_id();
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
-        let numbered_steps = self.resolve_numbered_steps();
+        let numbered_steps = self.effective_numbered_steps(support_root);
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
         let resolved_kfs = self.resolve_keyframe_tracks();
         let kf_specs: Vec<fold_3d::FoldKeyframeTrack<'_>> = resolved_kfs
@@ -13118,7 +13169,21 @@ impl eframe::App for CadApp {
         if self.fold_animating {
             let dt_s = (dt_ms as f64 / 1000.0).clamp(0.001, 0.05);
             let max_p = self.max_anim_progress();
-            let speed = if max_p > 1.2 { 0.72 } else { 0.45 };
+            let active_stages = {
+                let st = self.effective_numbered_steps(self.effective_support_face_id());
+                let mut uniq: Vec<usize> = st.iter().map(|&(_, s)| s).collect();
+                uniq.sort_unstable();
+                uniq.dedup();
+                uniq.len()
+            };
+            let speed = if max_p > 1.2 {
+                0.72
+            } else if active_stages >= 2 {
+                // Smoothly pace multi-stage folding (~0.62 s per stage, bounded nicely)
+                (1.0 / (active_stages as f64 * 0.62)).clamp(0.14, 0.45)
+            } else {
+                0.45
+            };
             self.fold_progress += self.fold_anim_dir * dt_s * speed;
             if self.fold_auto_finish {
                 if self.fold_progress >= 1.0 {
@@ -16516,7 +16581,7 @@ impl eframe::App for CadApp {
                                     self.fold_animating = false;
                                     self.fold_pick_mode = FoldPickMode::NumberFolds;
                                     self.ensure_mesh_3d();
-                                    let foldable = self.planar.faces.len().saturating_sub(1);
+                                    let foldable = self.planar.solid_face_count().saturating_sub(1);
                                     self.status = format!(
                                         "Numerar dobleces activo ({foldable} números disponibles): arrastra cada número sobre las áreas (puedes repetir números)."
                                     );
@@ -16621,29 +16686,9 @@ impl eframe::App for CadApp {
                                 self.action_reset_total_3d();
                             }
 
-                            // Animación automática: la app completa el montaje hasta la posición final (90°)
+                            // Animación automática: montaje coherente por fases sin colisiones hasta 90°
                             if opt_action_btn(ui, "Animación automática", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
-                                self.push_fold_undo();
-                                self.animation_cleared = false;
-                                self.numbered_fold_pts.clear();
-                                self.manual_fold_enabled = false;
-                                self.manual_fold_pts.clear();
-                                self.base_fold_angles_pts.clear();
-                                self.fold_tracks.clear();
-                                self.fold_max_caps_pts.clear();
-                                self.selected_fold_track = None;
-                                self.selected_keyframes.clear();
-                                self.fold_pick_mode = FoldPickMode::None;
-                                if self.fold_progress >= 0.99 {
-                                    self.fold_progress = 0.0;
-                                }
-                                self.fold_anim_dir = 1.0;
-                                self.fold_auto_finish = true;
-                                self.fold_animating = true;
-                                if self.view_mode == ViewMode::Mode2D {
-                                    self.view_mode = ViewMode::Split;
-                                }
-                                self.status = "Animación automática: montando el troquel hasta su posición final (90°)...".into();
+                                self.action_auto_animate_3d();
                             }
 
                             ui.separator();
@@ -17210,7 +17255,7 @@ impl eframe::App for CadApp {
         let numbered_steps_3d = self.resolve_numbered_steps();
         let numbered_folds_ui_3d = viewport_3d::NumberedFoldsUi {
             active: self.fold_pick_mode == FoldPickMode::NumberFolds,
-            total_numbers: self.planar.faces.len().saturating_sub(1),
+            total_numbers: self.planar.solid_face_count().saturating_sub(1),
             base_face_id: self.planar.base_face_id,
             assignments: &numbered_steps_3d,
         };
@@ -20415,11 +20460,11 @@ impl eframe::App for CadApp {
                     let fold_len = self.spatial.fold_mm;
                     let metrics_txt = if canvas_rect.width() < 585.0 {
                         format!("{} caras · {} bisagras · {w_mm:.1} × {h_mm:.1} mm",
-                            self.planar.faces.len(), self.planar.hinges.len())
+                            self.planar.solid_face_count(), self.planar.hinges.len())
                     } else {
                         format!(
                         "Caras: {} · Bisagras: {} · Pliego: {:.1} × {:.1} mm · {} trazos · Corte {:.0} mm · Hendido {:.0} mm",
-                        self.planar.faces.len(),
+                        self.planar.solid_face_count(),
                         self.planar.hinges.len(),
                         w_mm,
                         h_mm,
