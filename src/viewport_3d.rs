@@ -49,6 +49,14 @@ pub struct FoldStepUi {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+pub struct NumberedFoldsUi<'a> {
+    pub active: bool,
+    pub total_numbers: usize,
+    pub base_face_id: Option<usize>,
+    pub assignments: &'a [(usize, usize)],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Viewport3DResult {
     pub picked_face_id: Option<usize>,
     pub picked_hinge_idx: Option<usize>,
@@ -73,6 +81,9 @@ pub struct Viewport3DResult {
     pub crease_changed: bool,
     pub jpg_crop_finished: Option<([f32; 4], [f32; 2])>,
     pub jpg_crop_cancelled: bool,
+    pub assign_numbered_fold: Option<(usize, usize)>,
+    pub remove_numbered_fold: Option<usize>,
+    pub clear_all_numbered_folds: bool,
 }
 
 /// Active interactive drag state for the Blender-style 3D Hinge-Axis Rotation Gizmo.
@@ -189,6 +200,7 @@ pub struct Camera3D {
     pub gizmo_drag: Option<HingeGizmoDrag>,
     pub timeline_drag: Option<TimelineDrag>,
     pub jpg_crop_start: Option<Pos2>,
+    pub dragging_fold_number: Option<usize>,
 }
 
 impl Default for Camera3D {
@@ -204,6 +216,7 @@ impl Default for Camera3D {
             gizmo_drag: None,
             timeline_drag: None,
             jpg_crop_start: None,
+            dragging_fold_number: None,
         }
     }
 }
@@ -1237,6 +1250,59 @@ fn draw_diamond(painter: &Painter, center: Pos2, radius: f32, fill: Color32, str
     painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
 }
 
+fn step_badge_color(step: usize) -> Color32 {
+    const PALETTE: [Color32; 8] = [
+        Color32::from_rgb(0x7c, 0x3a, 0xed), // 1: Violet
+        Color32::from_rgb(0x02, 0x84, 0xc7), // 2: Sky
+        Color32::from_rgb(0x05, 0x96, 0x69), // 3: Emerald
+        Color32::from_rgb(0xd9, 0x77, 0x06), // 4: Amber
+        Color32::from_rgb(0xe1, 0x1d, 0x48), // 5: Rose
+        Color32::from_rgb(0x08, 0x91, 0xb2), // 6: Cyan
+        Color32::from_rgb(0xea, 0x58, 0x0c), // 7: Orange
+        Color32::from_rgb(0xc0, 0x26, 0xd3), // 8: Fuchsia
+    ];
+    PALETTE[step.saturating_sub(1) % PALETTE.len()]
+}
+
+fn face_3d_badge_anchor(mesh_3d: &FoldedMesh3D, fid: usize) -> Option<Vec3> {
+    let mut sum_pos = Vec3::ZERO;
+    let mut sum_norm = Vec3::ZERO;
+    let mut sum_w = 0.0_f64;
+    for tri in &mesh_3d.tris {
+        if tri.face_id != fid || tri.is_edge || !tri.is_exterior {
+            continue;
+        }
+        let area = (tri.b - tri.a).cross(tri.c - tri.a).len() * 0.5;
+        if area > 1e-6 {
+            let c = (tri.a + tri.b + tri.c) * (1.0 / 3.0);
+            sum_pos = sum_pos + c * area;
+            sum_norm = sum_norm + tri.normal * area;
+            sum_w += area;
+        }
+    }
+    if sum_w <= 1e-6 {
+        for tri in &mesh_3d.tris {
+            if tri.face_id != fid || tri.is_edge {
+                continue;
+            }
+            let area = (tri.b - tri.a).cross(tri.c - tri.a).len() * 0.5;
+            if area > 1e-6 {
+                let c = (tri.a + tri.b + tri.c) * (1.0 / 3.0);
+                sum_pos = sum_pos + c * area;
+                sum_norm = sum_norm + tri.normal * area;
+                sum_w += area;
+            }
+        }
+    }
+    if sum_w > 1e-6 {
+        let center = sum_pos * (1.0 / sum_w);
+        let n = sum_norm.normalized();
+        Some(center + n * 1.2)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_3d_viewport(
     ui: &mut Ui,
@@ -1253,6 +1319,7 @@ pub fn show_3d_viewport(
     selected_keyframes: &[(usize, usize)],
     show_fold_gizmo: bool,
     picking_fold_axis: bool,
+    numbered_folds: NumberedFoldsUi<'_>,
     light_canvas: bool,
     wireframe: bool,
     photorealistic: &mut bool,
@@ -1264,6 +1331,9 @@ pub fn show_3d_viewport(
     support_label: Option<&str>,
 ) -> Viewport3DResult {
     let mut result = Viewport3DResult::default();
+    if !numbered_folds.active {
+        cam.dragging_fold_number = None;
+    }
     let primary_release_on_key = matches!(cam.timeline_drag, Some(TimelineDrag::MoveKeyframe { .. }));
     let picking_any = pick_banner.is_some();
     let total_f = (*total_frames).clamp(20, 600) as f64;
@@ -1309,10 +1379,38 @@ pub fn show_3d_viewport(
     );
     let over_studio_panel = show_studio_overlay
         && hover_pos_now.map_or(false, |p| studio_panel_rect.expand(4.0).contains(p));
+    // Compute left-side lateral dock for 'Numerar dobleces' (below studio controls)
+    let show_numbering_panel = numbered_folds.active
+        && numbered_folds.total_numbers > 0
+        && rect.width() >= 220.0
+        && rect.height() >= 180.0;
+    let num_cols: usize = if numbered_folds.total_numbers > 14 && rect.width() >= 420.0 {
+        3
+    } else {
+        2
+    };
+    let num_rows = (numbered_folds.total_numbers + num_cols - 1) / num_cols;
+    let num_panel_w = (num_cols as f32 * 44.0 + 28.0).min((rect.width() * 0.35).max(112.0));
+    let num_panel_top = if show_studio_overlay {
+        studio_panel_rect.max.y + 10.0
+    } else {
+        rect.min.y + 48.0
+    };
+    let max_num_panel_h = (rect.max.y - num_panel_top - 28.0).max(96.0);
+    let desired_num_panel_h = 56.0 + (num_rows as f32 * 38.0) + 34.0;
+    let num_panel_h = desired_num_panel_h.min(max_num_panel_h);
+    let numbering_panel_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + 12.0, num_panel_top),
+        egui::vec2(num_panel_w, num_panel_h),
+    );
+    let over_numbering_panel = show_numbering_panel
+        && hover_pos_now.map_or(false, |p| numbering_panel_rect.expand(4.0).contains(p));
     // Only block orbit when a DIFFERENT widget (e.g. a slider) is being dragged, NOT the canvas itself!
     let other_widget_dragging = ui.ctx().dragged_id().is_some_and(|id| id != response.id);
     let over_corner_gizmo = hover_pos_now.map_or(false, |p| gizmo_guard_rect.contains(p))
         || over_studio_panel
+        || over_numbering_panel
+        || cam.dragging_fold_number.is_some()
         || other_widget_dragging;
 
     painter.rect_filled(
@@ -1470,6 +1568,7 @@ pub fn show_3d_viewport(
     }
 
     let mut hovered_hinge_preview: Option<usize> = None;
+    let mut drag_drop_target_face: Option<usize> = None;
 
     if mesh_3d.tris.is_empty() {
         if let Some(pctx) = photo_ctx.as_mut().filter(|_| use_photo_gpu) {
@@ -1578,7 +1677,20 @@ pub fn show_3d_viewport(
 
         let can_pick_existing = show_fold_gizmo && has_steps && !*fold_animating;
         let mut hovered_face_id: Option<usize> = None;
-        if (picking_any || can_pick_existing) && !block_canvas_nav {
+        if let Some(drag_num) = cam.dragging_fold_number {
+            let ptr_pos = ui.ctx().input(|i| i.pointer.latest_pos());
+            if let Some(mp) = ptr_pos.filter(|p| rect.contains(*p) && !over_numbering_panel) {
+                drag_drop_target_face = pick_face_ray(mp);
+                hovered_face_id = drag_drop_target_face
+                    .filter(|&fid| Some(fid) != numbered_folds.base_face_id);
+            }
+            if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                if let Some(fid) = drag_drop_target_face {
+                    result.assign_numbered_fold = Some((fid, drag_num));
+                }
+                cam.dragging_fold_number = None;
+            }
+        } else if (picking_any || can_pick_existing) && !block_canvas_nav {
             let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
             if let Some(mp) = hover_pos {
                 if picking_fold_axis {
@@ -1590,7 +1702,9 @@ pub fn show_3d_viewport(
                 if hovered_face_id.is_none() {
                     if let Some(fid) = pick_face_ray(mp) {
                         if picking_any {
-                            hovered_face_id = Some(fid);
+                            if !numbered_folds.active || Some(fid) != numbered_folds.base_face_id {
+                                hovered_face_id = Some(fid);
+                            }
                             if picking_fold_axis {
                                 hovered_hinge_preview = mesh_3d
                                     .hinges_3d
@@ -1611,7 +1725,20 @@ pub fn show_3d_viewport(
                 }
             }
 
-            if response.clicked_by(egui::PointerButton::Primary) {
+            if numbered_folds.active && response.clicked_by(egui::PointerButton::Secondary) {
+                let click_pos = ui
+                    .ctx()
+                    .input(|i| i.pointer.interact_pos())
+                    .or(hover_pos)
+                    .filter(|p| rect.contains(*p));
+                if let Some(fid) = click_pos.and_then(pick_face_ray) {
+                    if numbered_folds.assignments.iter().any(|&(f, _)| f == fid) {
+                        result.remove_numbered_fold = Some(fid);
+                    }
+                }
+            }
+
+            if !numbered_folds.active && response.clicked_by(egui::PointerButton::Primary) {
                 let click_pos = ui
                     .ctx()
                     .input(|i| i.pointer.interact_pos())
@@ -1785,7 +1912,26 @@ pub fn show_3d_viewport(
         // - ALSO allows clicking an already-created fold in 3D when `show_fold_gizmo && has_steps` to switch gizmo!
         let can_pick_existing = show_fold_gizmo && has_steps && !*fold_animating;
         let mut hovered_face_id: Option<usize> = None;
-        if (picking_any || can_pick_existing) && !block_canvas_nav {
+        if let Some(drag_num) = cam.dragging_fold_number {
+            let ptr_pos = ui.ctx().input(|i| i.pointer.latest_pos());
+            if let Some(mp) = ptr_pos.filter(|p| rect.contains(*p) && !over_numbering_panel) {
+                for t in draw_list.iter().rev() {
+                    if pt_in_screen_tri(mp, t.pa, t.pb, t.pc) {
+                        drag_drop_target_face = Some(t.face_id);
+                        if Some(t.face_id) != numbered_folds.base_face_id {
+                            hovered_face_id = Some(t.face_id);
+                        }
+                        break;
+                    }
+                }
+            }
+            if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                if let Some(fid) = drag_drop_target_face {
+                    result.assign_numbered_fold = Some((fid, drag_num));
+                }
+                cam.dragging_fold_number = None;
+            }
+        } else if (picking_any || can_pick_existing) && !block_canvas_nav {
             let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
             if let Some(mp) = hover_pos {
                 if picking_fold_axis {
@@ -1798,7 +1944,9 @@ pub fn show_3d_viewport(
                     for t in draw_list.iter().rev() {
                         if pt_in_screen_tri(mp, t.pa, t.pb, t.pc) {
                             if picking_any {
-                                hovered_face_id = Some(t.face_id);
+                                if !numbered_folds.active || Some(t.face_id) != numbered_folds.base_face_id {
+                                    hovered_face_id = Some(t.face_id);
+                                }
                                 if picking_fold_axis {
                                     hovered_hinge_preview = mesh_3d
                                         .hinges_3d
@@ -1822,7 +1970,25 @@ pub fn show_3d_viewport(
                 }
             }
 
-            if response.clicked_by(egui::PointerButton::Primary) {
+            if numbered_folds.active && response.clicked_by(egui::PointerButton::Secondary) {
+                let click_pos = ui
+                    .ctx()
+                    .input(|i| i.pointer.interact_pos())
+                    .or(hover_pos)
+                    .filter(|p| rect.contains(*p));
+                if let Some(cp) = click_pos {
+                    for t in draw_list.iter().rev() {
+                        if pt_in_screen_tri(cp, t.pa, t.pb, t.pc) {
+                            if numbered_folds.assignments.iter().any(|&(f, _)| f == t.face_id) {
+                                result.remove_numbered_fold = Some(t.face_id);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !numbered_folds.active && response.clicked_by(egui::PointerButton::Primary) {
                 let click_pos = ui
                     .ctx()
                     .input(|i| i.pointer.interact_pos())
@@ -2041,6 +2207,34 @@ pub fn show_3d_viewport(
                 up,
                 forward,
             );
+        }
+    }
+
+    // 3b. Draw 3D on-face numbered fold step badges (visible during numbering AND playback)
+    if !numbered_folds.assignments.is_empty() && !mesh_3d.tris.is_empty() {
+        for &(fid, step) in numbered_folds.assignments {
+            if let Some(anchor) = face_3d_badge_anchor(mesh_3d, fid) {
+                if let Some((sp, _depth)) = cam.project(anchor, rect, eye, right, up, forward) {
+                    if rect.contains(sp) {
+                        let col = step_badge_color(step);
+                        let radius = if step >= 10 { 13.5_f32 } else { 12.0_f32 };
+                        painter.circle_filled(
+                            sp + egui::vec2(1.0, 2.0),
+                            radius + 1.0,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+                        );
+                        painter.circle_filled(sp, radius, col);
+                        painter.circle_stroke(sp, radius, Stroke::new(1.8_f32, Color32::WHITE));
+                        painter.text(
+                            sp,
+                            Align2::CENTER_CENTER,
+                            format!("{step}"),
+                            FontId::proportional(13.0),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2421,6 +2615,251 @@ pub fn show_3d_viewport(
         }
     } else {
         cam.jpg_crop_start = None;
+    }
+
+    // 4c. On-canvas lateral dock for 'Numerar dobleces' (draggable reusable step number tiles)
+    if show_numbering_panel {
+        let panel_bg = if light_canvas {
+            Color32::from_rgba_unmultiplied(0xf1, 0xf5, 0xf9, 232)
+        } else {
+            Color32::from_rgba_unmultiplied(0x0f, 0x17, 0x2a, 232)
+        };
+        let panel_border = Color32::from_rgba_unmultiplied(0x8b, 0x5c, 0xf6, 195);
+        let txt_main = if light_canvas {
+            Color32::from_rgb(0x0f, 0x17, 0x2a)
+        } else {
+            Color32::from_rgb(0xf1, 0xf5, 0xf9)
+        };
+        let txt_sub = if light_canvas {
+            Color32::from_rgb(0x47, 0x55, 0x69)
+        } else {
+            Color32::from_rgb(0x94, 0xa3, 0xb8)
+        };
+
+        painter.rect_filled(numbering_panel_rect, 10.0, panel_bg);
+        painter.rect_stroke(
+            numbering_panel_rect,
+            10.0,
+            Stroke::new(1.4_f32, panel_border),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner_rect = numbering_panel_rect.shrink2(egui::vec2(8.0, 8.0));
+        let mut n_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("canvas_3d_numbered_folds_panel")
+                .max_rect(inner_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        n_ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+
+        n_ui.label(
+            RichText::new("Numerar dobleces")
+                .size(12.0)
+                .strong()
+                .color(txt_main),
+        );
+        n_ui.label(
+            RichText::new("Arrastra a las áreas")
+                .size(10.0)
+                .color(txt_sub),
+        );
+        n_ui.add_space(2.0);
+
+        let scroll_h = (inner_rect.height() - 72.0).max(40.0);
+        egui::ScrollArea::vertical()
+            .id_salt("numbered_folds_tiles_scroll")
+            .max_height(scroll_h)
+            .show(&mut n_ui, |ui| {
+                let mut step = 1usize;
+                while step <= numbered_folds.total_numbers {
+                    ui.horizontal(|ui| {
+                        for _ in 0..num_cols {
+                            if step > numbered_folds.total_numbers {
+                                break;
+                            }
+                            let cur_step = step;
+                            step += 1;
+                            let assigned_count = numbered_folds
+                                .assignments
+                                .iter()
+                                .filter(|&&(_, s)| s == cur_step)
+                                .count();
+                            let base_col = step_badge_color(cur_step);
+                            let is_dragging_this = cam.dragging_fold_number == Some(cur_step);
+                            let (tile_rect, tile_resp) = ui.allocate_exact_size(
+                                egui::vec2(39.0, 32.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let hovered = tile_resp.hovered();
+                            let fill = if is_dragging_this {
+                                base_col
+                            } else if assigned_count > 0 {
+                                Color32::from_rgba_unmultiplied(
+                                    base_col.r(),
+                                    base_col.g(),
+                                    base_col.b(),
+                                    if hovered { 245 } else { 215 },
+                                )
+                            } else if hovered {
+                                Color32::from_rgba_unmultiplied(
+                                    base_col.r(),
+                                    base_col.g(),
+                                    base_col.b(),
+                                    160,
+                                )
+                            } else if light_canvas {
+                                Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                            } else {
+                                Color32::from_rgb(0x1e, 0x29, 0x3b)
+                            };
+                            let border = if is_dragging_this || assigned_count > 0 || hovered {
+                                Stroke::new(1.5_f32, Color32::WHITE)
+                            } else {
+                                Stroke::new(1.0_f32, base_col)
+                            };
+                            let p = ui.painter();
+                            p.rect_filled(tile_rect, 6.0, fill);
+                            p.rect_stroke(tile_rect, 6.0, border, egui::StrokeKind::Inside);
+                            let num_color = if assigned_count > 0 || is_dragging_this || hovered {
+                                Color32::WHITE
+                            } else {
+                                txt_main
+                            };
+                            p.text(
+                                tile_rect.center(),
+                                Align2::CENTER_CENTER,
+                                format!("{cur_step}"),
+                                FontId::proportional(14.0),
+                                num_color,
+                            );
+                            if assigned_count > 0 {
+                                let badge_c = Pos2::new(tile_rect.max.x - 6.0, tile_rect.min.y + 6.0);
+                                p.circle_filled(badge_c, 6.5, Color32::from_rgb(0x0f, 0x17, 0x2a));
+                                p.circle_stroke(badge_c, 6.5, Stroke::new(1.0_f32, Color32::WHITE));
+                                p.text(
+                                    badge_c,
+                                    Align2::CENTER_CENTER,
+                                    format!("{assigned_count}"),
+                                    FontId::proportional(9.0),
+                                    Color32::WHITE,
+                                );
+                            }
+                            if hovered && cam.dragging_fold_number.is_none() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                            }
+                            if tile_resp.is_pointer_button_down_on()
+                                && ui.ctx().input(|i| i.pointer.primary_down())
+                                && cam.dragging_fold_number.is_none()
+                            {
+                                cam.dragging_fold_number = Some(cur_step);
+                            }
+                            tile_resp.on_hover_text(format!(
+                                "Paso {cur_step} ({assigned_count} área(s)) · Arrastra sobre cualquier área (reutilizable)"
+                            ));
+                        }
+                    });
+                }
+            });
+
+        n_ui.add_space(4.0);
+        let clear_enabled = !numbered_folds.assignments.is_empty();
+        let clear_btn = n_ui.add_enabled(
+            clear_enabled,
+            egui::Button::new(
+                RichText::new(if clear_enabled {
+                    format!("Limpiar ({})", numbered_folds.assignments.len())
+                } else {
+                    "Limpiar".to_string()
+                })
+                .size(11.0)
+                .color(if clear_enabled { Color32::WHITE } else { txt_sub }),
+            )
+            .fill(if clear_enabled {
+                Color32::from_rgb(0xbe, 0x12, 0x3c)
+            } else if light_canvas {
+                Color32::from_rgb(0xcb, 0xd5, 0xe1)
+            } else {
+                Color32::from_rgb(0x1e, 0x29, 0x3b)
+            })
+            .min_size(egui::vec2(inner_rect.width(), 24.0)),
+        );
+        if clear_btn
+            .on_hover_text("Quitar todos los números asignados (también puedes hacer clic derecho sobre un área)")
+            .clicked()
+        {
+            result.clear_all_numbered_folds = true;
+        }
+    }
+
+    // 4d. Floating ghost badge while dragging a fold step number over the 3D canvas
+    if let Some(drag_num) = cam.dragging_fold_number {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
+        if let Some(ptr) = ui.ctx().input(|i| i.pointer.latest_pos()) {
+            let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("drag_fold_number_ghost"),
+            ));
+            let col = step_badge_color(drag_num);
+            let is_over_base = drag_drop_target_face.is_some()
+                && drag_drop_target_face == numbered_folds.base_face_id;
+            let is_over_valid = drag_drop_target_face.is_some() && !is_over_base;
+
+            fg.circle_filled(
+                ptr + egui::vec2(2.0, 3.0),
+                18.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+            );
+            fg.circle_filled(
+                ptr,
+                17.0,
+                if is_over_base {
+                    Color32::from_rgb(0x99, 0x1b, 0x1b)
+                } else {
+                    col
+                },
+            );
+            fg.circle_stroke(
+                ptr,
+                17.0,
+                Stroke::new(
+                    2.2_f32,
+                    if is_over_valid {
+                        Color32::from_rgb(0x34, 0xd3, 0x99)
+                    } else {
+                        Color32::WHITE
+                    },
+                ),
+            );
+            fg.text(
+                ptr,
+                Align2::CENTER_CENTER,
+                format!("{drag_num}"),
+                FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+
+            let tag_opt = if is_over_base {
+                Some(("BASE (no se dobla)".to_string(), Color32::from_rgb(0xef, 0x44, 0x44)))
+            } else if is_over_valid {
+                Some((format!("Soltar → Paso {drag_num}"), Color32::from_rgb(0x10, 0xb9, 0x81)))
+            } else {
+                None
+            };
+            if let Some((tag, accent)) = tag_opt {
+                let g = fg.layout_no_wrap(tag, FontId::proportional(11.5), Color32::WHITE);
+                let tag_pos = ptr + egui::vec2(0.0, -30.0);
+                let pr = Rect::from_center_size(tag_pos, g.size() + egui::vec2(14.0, 6.0));
+                fg.rect_filled(pr, 5.0, Color32::from_rgba_unmultiplied(15, 23, 42, 235));
+                fg.rect_stroke(pr, 5.0, Stroke::new(1.2_f32, accent), egui::StrokeKind::Inside);
+                fg.galley(
+                    Pos2::new(pr.center().x - g.size().x * 0.5, pr.center().y - g.size().y * 0.5),
+                    g,
+                    Color32::WHITE,
+                );
+            }
+        }
     }
 
     let hud_clip = Rect::from_min_max(rect.min, Pos2::new((rect.max.x - 130.0).max(rect.min.x + 80.0), rect.max.y));
@@ -3503,7 +3942,7 @@ mod tests {
                 let mut studio = StudioControls3D::default();
                 result = show_3d_viewport(ui, cam, &FoldedMesh3D::default(), progress,
                     &mut false, &mut 1.0, &mut false, &mut total, 2.0, &steps,
-                    Some(0), &[], true, false, false, false, &mut photo_on, &mut studio, None, None, None, None, None);
+                    Some(0), &[], true, false, NumberedFoldsUi::default(), false, false, &mut photo_on, &mut studio, None, None, None, None, None);
             });
         });
         (result, out)
@@ -3658,7 +4097,7 @@ mod tests {
                     let _ = show_3d_viewport(
                         ui, &mut cam, &FoldedMesh3D::default(), &mut progress,
                         &mut false, &mut 1.0, &mut false, &mut total, 2.0, &[],
-                        None, &[], false, false, false, false, &mut photo_on, &mut studio,
+                        None, &[], false, false, NumberedFoldsUi::default(), false, false, &mut photo_on, &mut studio,
                         None, None, None, None, None,
                     );
                 });

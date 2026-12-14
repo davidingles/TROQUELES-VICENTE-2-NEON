@@ -383,6 +383,11 @@ pub struct FoldOptions<'a> {
     pub root_face_id: Option<usize>,
     /// Ordered sequence of face IDs to fold one after another as `fold_progress` goes 0..1.
     pub fold_order: &'a [usize],
+    /// Optional per-face numbered folding steps `(face_id, step_number)` (1-based).
+    /// Multiple faces can share the same step number and fold simultaneously in that stage.
+    /// When non-empty (and no explicit keyframe tracks are active), ONLY numbered faces fold;
+    /// unnumbered faces remain at their base angle.
+    pub numbered_steps: &'a [(usize, usize)],
     /// Face IDs that fold in the negative (opposite) direction.
     pub negative_faces: &'a [usize],
     /// When `Some(list)`, ONLY faces in `list` fold; unselected faces stay at their base angle.
@@ -460,6 +465,31 @@ pub fn compute_current_face_angles(
         1
     };
 
+    let mut unique_steps: Vec<usize> = opts
+        .numbered_steps
+        .iter()
+        .filter_map(|&(fid, step)| {
+            if fid < n_faces && fid != fold_root && step > 0 {
+                Some(step)
+            } else {
+                None
+            }
+        })
+        .collect();
+    unique_steps.sort_unstable();
+    unique_steps.dedup();
+    let has_numbered_steps = !unique_steps.is_empty();
+    let mut numbered_stage: Vec<Option<usize>> = vec![None; n_faces];
+    if has_numbered_steps {
+        for &(fid, step) in opts.numbered_steps {
+            if fid < n_faces && fid != fold_root && step > 0 {
+                if let Ok(stage_idx) = unique_steps.binary_search(&step) {
+                    numbered_stage[fid] = Some(stage_idx);
+                }
+            }
+        }
+    }
+
     let has_keyframe_tracks = !opts.keyframe_tracks.is_empty();
     let mut raw_angles = vec![0.0_f64; n_faces];
     for fid in 0..n_faces {
@@ -511,6 +541,39 @@ pub fn compute_current_face_angles(
                 }
             }
             raw_angles[fid] = deg.to_radians();
+            continue;
+        }
+
+        // 1.5 Numbered folding steps: faces sharing a step number fold simultaneously;
+        // unnumbered faces remain completely flat (at their base angle).
+        if has_numbered_steps {
+            let base_deg = base_angle_map[fid].to_degrees();
+            if let Some(stage_idx) = numbered_stage[fid] {
+                let sign = if opts.negative_faces.contains(&fid) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let n = unique_steps.len() as f64;
+                let stage = stage_idx as f64;
+                let mut deg = if global_p <= 1.0 {
+                    let child_t = (global_p * n - stage).clamp(0.0, 1.0);
+                    base_deg + (sign * 90.0 - base_deg) * child_t
+                } else {
+                    let extra_t = ((global_p - 1.0) * n - stage).clamp(0.0, 1.0);
+                    sign * (90.0 + 90.0 * extra_t)
+                };
+                if let Some(cap) = cap_map[fid] {
+                    if sign >= 0.0 {
+                        deg = deg.min(cap.max(base_deg));
+                    } else {
+                        deg = deg.max((-cap).min(base_deg));
+                    }
+                }
+                raw_angles[fid] = deg.to_radians();
+            } else {
+                raw_angles[fid] = base_angle_map[fid];
+            }
             continue;
         }
 
@@ -1898,6 +1961,7 @@ pub fn export_animated_glb(
     let is_untouched_flat = opts.fold_tracks.is_empty()
         && opts.keyframe_tracks.is_empty()
         && opts.fold_order.is_empty()
+        && opts.numbered_steps.is_empty()
         && opts.base_angles_rad.is_empty()
         && opts.manual_faces.is_some_and(|m| m.is_empty());
     let eff_opts = if is_untouched_flat {
@@ -4169,5 +4233,58 @@ mod tests {
             found_moving_panel,
             "Frozen static pose must still synthesize a real 0°->90° animation in exported GLB!"
         );
+    }
+
+    #[test]
+    fn numbered_steps_fold_shared_numbers_simultaneously_and_keep_unnumbered_flat() {
+        let doc = crate::templates::generate_tray(&crate::templates::TrayParams::default());
+        let mut graph = PlanarGraph::default();
+        graph.ensure_updated_with_auto_base(&doc, None, true);
+        let base_id = graph.base_face_id.expect("tray must have a base face");
+        let flaps: Vec<usize> = (0..graph.faces.len()).filter(|&f| f != base_id).collect();
+        assert!(flaps.len() >= 4, "tray must have at least 4 foldable flaps");
+
+        // Assign step 1 to flaps[0] & flaps[1] (simultaneous!), step 3 to flaps[2] (skipping 2),
+        // and leave flaps[3] completely unnumbered.
+        let numbered = [(flaps[0], 1), (flaps[1], 1), (flaps[2], 3)];
+        let deg_of = |prog: f64, fid: usize| -> f64 {
+            let angles = compute_current_face_angles(
+                &graph,
+                prog,
+                FoldOptions {
+                    root_face_id: Some(base_id),
+                    numbered_steps: &numbered,
+                    ..Default::default()
+                },
+            );
+            angles
+                .iter()
+                .find(|&&(f, _)| f == fid)
+                .map(|&(_, r)| r.to_degrees())
+                .unwrap_or(0.0)
+        };
+
+        // At 0.25 (halfway through stage 1 of 2): flaps[0] and flaps[1] fold together to 45°
+        assert!((deg_of(0.25, flaps[0]) - 45.0).abs() < 1e-3);
+        assert!((deg_of(0.25, flaps[1]) - 45.0).abs() < 1e-3);
+        assert!(deg_of(0.25, flaps[2]).abs() < 1e-3);
+        assert!(deg_of(0.25, flaps[3]).abs() < 1e-3);
+
+        // At 0.50 (end of stage 1): flaps[0] & flaps[1] at 90°, flaps[2] & flaps[3] still at 0°
+        assert!((deg_of(0.50, flaps[0]) - 90.0).abs() < 1e-3);
+        assert!((deg_of(0.50, flaps[1]) - 90.0).abs() < 1e-3);
+        assert!(deg_of(0.50, flaps[2]).abs() < 1e-3);
+        assert!(deg_of(0.50, flaps[3]).abs() < 1e-3);
+
+        // At 0.75 (halfway through stage 2): flaps[2] at 45°, unnumbered flaps[3] still flat
+        assert!((deg_of(0.75, flaps[2]) - 45.0).abs() < 1e-3);
+        assert!(deg_of(0.75, flaps[3]).abs() < 1e-3);
+
+        // At 1.00 (end): flaps[0..=2] at 90°, unnumbered flaps[3] and base stay at 0°
+        assert!((deg_of(1.00, flaps[0]) - 90.0).abs() < 1e-3);
+        assert!((deg_of(1.00, flaps[1]) - 90.0).abs() < 1e-3);
+        assert!((deg_of(1.00, flaps[2]) - 90.0).abs() < 1e-3);
+        assert!(deg_of(1.00, flaps[3]).abs() < 1e-3);
+        assert!(deg_of(1.00, base_id).abs() < 1e-3);
     }
 }

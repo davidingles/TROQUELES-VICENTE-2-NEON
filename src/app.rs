@@ -85,6 +85,7 @@ pub enum Tool {
 pub enum FoldPickMode {
     None,
     FoldOrder,
+    NumberFolds,
     NegativeFold,
     ManualFold,
 }
@@ -156,6 +157,8 @@ pub struct ArtworkSnapshot {
 pub struct FoldStateSnapshot {
     pub support_face_pt: Option<Vec2>,
     pub fold_order_pts: Vec<Vec2>,
+    #[serde(default)]
+    pub numbered_fold_pts: Vec<(Vec2, usize)>,
     pub negative_fold_pts: Vec<Vec2>,
     pub manual_fold_enabled: bool,
     pub manual_fold_pts: Vec<Vec2>,
@@ -857,6 +860,7 @@ pub struct CadApp {
     corrugated_edge_double_tex: Option<egui::TextureHandle>,
     pub fold_pick_mode: FoldPickMode,
     pub fold_order_pts: Vec<Vec2>,
+    pub numbered_fold_pts: Vec<(Vec2, usize)>,
     pub negative_fold_pts: Vec<Vec2>,
     pub manual_fold_enabled: bool,
     pub manual_fold_pts: Vec<Vec2>,
@@ -1106,6 +1110,7 @@ impl Default for CadApp {
             corrugated_edge_double_tex: None,
             fold_pick_mode: FoldPickMode::None,
             fold_order_pts: Vec::new(),
+            numbered_fold_pts: Vec::new(),
             negative_fold_pts: Vec::new(),
             manual_fold_enabled: false,
             manual_fold_pts: Vec::new(),
@@ -8712,6 +8717,9 @@ impl CadApp {
         for p in &mut self.fold_order_pts {
             *p = xform(*p);
         }
+        for (p, _) in &mut self.numbered_fold_pts {
+            *p = xform(*p);
+        }
         for p in &mut self.negative_fold_pts {
             *p = xform(*p);
         }
@@ -9230,6 +9238,7 @@ public class MapiHelper {{\n\
         self.picking_support = false;
         self.fold_pick_mode = FoldPickMode::None;
         self.fold_order_pts.clear();
+        self.numbered_fold_pts.clear();
         self.negative_fold_pts.clear();
         self.manual_fold_enabled = false;
         self.manual_fold_pts.clear();
@@ -9252,6 +9261,7 @@ public class MapiHelper {{\n\
         FoldStateSnapshot {
             support_face_pt: self.support_face_pt,
             fold_order_pts: self.fold_order_pts.clone(),
+            numbered_fold_pts: self.numbered_fold_pts.clone(),
             negative_fold_pts: self.negative_fold_pts.clone(),
             manual_fold_enabled: self.manual_fold_enabled,
             manual_fold_pts: self.manual_fold_pts.clone(),
@@ -9269,6 +9279,7 @@ public class MapiHelper {{\n\
     fn restore_fold_snapshot(&mut self, snap: FoldStateSnapshot) {
         self.support_face_pt = snap.support_face_pt;
         self.fold_order_pts = snap.fold_order_pts;
+        self.numbered_fold_pts = snap.numbered_fold_pts;
         self.negative_fold_pts = snap.negative_fold_pts;
         self.manual_fold_enabled = snap.manual_fold_enabled;
         self.manual_fold_pts = snap.manual_fold_pts;
@@ -9712,12 +9723,14 @@ public class MapiHelper {{\n\
         };
         let prev_base = self.resolve_base_fold_angles();
         let max_caps = self.resolve_max_caps();
+        let numbered_steps = self.resolve_numbered_steps();
         fold_3d::compute_current_face_angles(
             &self.planar,
             self.fold_progress,
             fold_3d::FoldOptions {
                 root_face_id: support_root,
                 fold_order: &ord_ids,
+                numbered_steps: &numbered_steps,
                 negative_faces: &neg_ids,
                 manual_faces: man_ids.as_deref(),
                 base_angles_rad: &prev_base,
@@ -10003,6 +10016,21 @@ public class MapiHelper {{\n\
             self.handle_3d_face_pick(fid, None);
             changed = true;
         }
+        if let Some((fid, step)) = res.assign_numbered_fold {
+            if self.assign_numbered_fold_face(fid, step) {
+                changed = true;
+            }
+        }
+        if let Some(fid) = res.remove_numbered_fold {
+            if self.remove_numbered_fold_face(fid) {
+                changed = true;
+            }
+        }
+        if res.clear_all_numbered_folds {
+            if self.clear_all_numbered_folds() {
+                changed = true;
+            }
+        }
         if res.master_timeline_interacted {
             changed = true;
         }
@@ -10126,13 +10154,14 @@ public class MapiHelper {{\n\
             FoldPickMode::NegativeFold => {
                 self.handle_3d_face_pick(h3.child_face_id, None);
             }
-            FoldPickMode::None => {}
+            FoldPickMode::NumberFolds | FoldPickMode::None => {}
         }
     }
 
     fn action_reset_total_3d(&mut self) {
         if !self.fold_tracks.is_empty()
             || !self.fold_order_pts.is_empty()
+            || !self.numbered_fold_pts.is_empty()
             || !self.base_fold_angles_pts.is_empty()
             || !self.animation_cleared
             || self.manual_fold_enabled
@@ -10146,6 +10175,7 @@ public class MapiHelper {{\n\
         self.animation_cleared = true;
         self.base_fold_angles_pts.clear();
         self.fold_order_pts.clear();
+        self.numbered_fold_pts.clear();
         self.fold_tracks.clear();
         self.fold_max_caps_pts.clear();
         self.selected_fold_track = None;
@@ -10175,6 +10205,96 @@ public class MapiHelper {{\n\
         out
     }
 
+    fn resolve_numbered_steps(&self) -> Vec<(usize, usize)> {
+        let base_id = self.planar.base_face_id;
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(self.numbered_fold_pts.len());
+        for &(pt, step) in &self.numbered_fold_pts {
+            if step == 0 {
+                continue;
+            }
+            if let Some(fid) = self.planar.face_at_point(pt) {
+                if Some(fid) == base_id {
+                    continue;
+                }
+                if let Some(existing) = out.iter_mut().find(|(f, _)| *f == fid) {
+                    existing.1 = step;
+                } else {
+                    out.push((fid, step));
+                }
+            }
+        }
+        out
+    }
+
+    fn assign_numbered_fold_face(&mut self, fid: usize, step: usize) -> bool {
+        if step == 0 {
+            return false;
+        }
+        if Some(fid) == self.planar.base_face_id {
+            self.status = "La BASE es fija y no se dobla; suelta el número sobre un área plegable.".into();
+            return false;
+        }
+        let Some(face) = self.planar.faces.get(fid) else {
+            return false;
+        };
+        let centroid = face.centroid;
+        let lbl = face.label.clone();
+        self.push_fold_undo();
+        if !self.fold_tracks.is_empty() {
+            self.fold_tracks.clear();
+            self.selected_fold_track = None;
+            self.selected_keyframes.clear();
+        }
+        self.numbered_fold_pts
+            .retain(|&(pt, _)| self.planar.face_at_point(pt) != Some(fid));
+        self.numbered_fold_pts.push((centroid, step));
+        self.fold_auto_finish = false;
+        let same_step_count = self
+            .resolve_numbered_steps()
+            .iter()
+            .filter(|&&(_, s)| s == step)
+            .count();
+        self.status = if same_step_count > 1 {
+            format!("Área '{lbl}' asignada al Paso {step} ({same_step_count} áreas se doblarán a la vez en el Paso {step}).")
+        } else {
+            format!("Área '{lbl}' asignada al Paso {step}.")
+        };
+        true
+    }
+
+    fn remove_numbered_fold_face(&mut self, fid: usize) -> bool {
+        let had = self
+            .numbered_fold_pts
+            .iter()
+            .any(|&(pt, _)| self.planar.face_at_point(pt) == Some(fid));
+        if !had {
+            return false;
+        }
+        self.push_fold_undo();
+        self.numbered_fold_pts
+            .retain(|&(pt, _)| self.planar.face_at_point(pt) != Some(fid));
+        let lbl = self
+            .planar
+            .faces
+            .get(fid)
+            .map(|f| f.label.as_str())
+            .unwrap_or("Área");
+        self.status = format!("Número quitado de '{lbl}' (no se doblará).");
+        true
+    }
+
+    fn clear_all_numbered_folds(&mut self) -> bool {
+        if self.numbered_fold_pts.is_empty() {
+            return false;
+        }
+        self.push_fold_undo();
+        self.numbered_fold_pts.clear();
+        self.fold_progress = 0.0;
+        self.fold_animating = false;
+        self.status = "Todos los números de doblado borrados.".into();
+        true
+    }
+
     fn current_3d_pick_banner(&self) -> Option<&'static str> {
         if self.picking_support {
             Some("MODO APOYO: haz clic en un área (2D o 3D) para apoyarla en la superficie")
@@ -10183,6 +10303,9 @@ public class MapiHelper {{\n\
                 FoldPickMode::None => None,
                 FoldPickMode::FoldOrder => {
                     Some("ORDEN DE DOBLADO: pincha un eje o área en 3D para rotarlo con el gizmo y fijar fotogramas clave")
+                }
+                FoldPickMode::NumberFolds => {
+                    Some("NUMERAR DOBLECES: arrastra un número del lateral sobre cada área (puedes repetir números · clic derecho quita)")
                 }
                 FoldPickMode::NegativeFold => {
                     Some("DOBLADO NEGATIVO: pincha un área o eje para invertir su sentido de rotación")
@@ -10207,7 +10330,7 @@ public class MapiHelper {{\n\
         }
 
         match self.fold_pick_mode {
-            FoldPickMode::None => {}
+            FoldPickMode::None | FoldPickMode::NumberFolds => {}
             FoldPickMode::FoldOrder => {
                 self.add_or_select_fold_step(fid, pt, &lbl);
             }
@@ -10324,6 +10447,7 @@ public class MapiHelper {{\n\
         self.planar.ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
         let support_root = self.effective_support_face_id();
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
+        let numbered_steps = self.resolve_numbered_steps();
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
         let resolved_kfs = self.resolve_keyframe_tracks();
         let manual_ids_vec = if self.animation_cleared {
@@ -10367,6 +10491,7 @@ public class MapiHelper {{\n\
         self.studio_3d.crease_width_scale.to_bits().hash(&mut hasher);
         support_root.hash(&mut hasher);
         fold_order_ids.hash(&mut hasher);
+        numbered_steps.hash(&mut hasher);
         negative_ids.hash(&mut hasher);
         manual_ids_vec.hash(&mut hasher);
         base_angles.len().hash(&mut hasher);
@@ -10418,6 +10543,7 @@ public class MapiHelper {{\n\
                 fold_3d::FoldOptions {
                     root_face_id: support_root,
                     fold_order: &fold_order_ids,
+                    numbered_steps: &numbered_steps,
                     negative_faces: &negative_ids,
                     manual_faces: manual_ids_vec.as_deref(),
                     base_angles_rad: &base_angles,
@@ -10441,6 +10567,7 @@ public class MapiHelper {{\n\
         }
         let support_root = self.effective_support_face_id();
         let fold_order_ids = self.resolve_face_pts(&self.fold_order_pts);
+        let numbered_steps = self.resolve_numbered_steps();
         let negative_ids = self.resolve_face_pts(&self.negative_fold_pts);
         let resolved_kfs = self.resolve_keyframe_tracks();
         let kf_specs: Vec<fold_3d::FoldKeyframeTrack<'_>> = resolved_kfs
@@ -10500,6 +10627,7 @@ public class MapiHelper {{\n\
             fold_3d::FoldOptions {
                 root_face_id: support_root,
                 fold_order: &fold_order_ids,
+                numbered_steps: &numbered_steps,
                 negative_faces: &negative_ids,
                 manual_faces: manual_ids_vec.as_deref(),
                 base_angles_rad: &base_angles,
@@ -16347,6 +16475,54 @@ impl eframe::App for CadApp {
                                 }
                             }
 
+                            // 2. Numerar dobleces (panel lateral con fichas numeradas arrastrables y reutilizables)
+                            let num_active = self.fold_pick_mode == FoldPickMode::NumberFolds;
+                            let num_assigned = self.resolve_numbered_steps().len();
+                            let num_lbl = if num_assigned == 0 {
+                                "Numerar dobleces".to_string()
+                            } else {
+                                format!("Numerar dobleces ({num_assigned})")
+                            };
+                            if opt_mode_btn(
+                                ui,
+                                &num_lbl,
+                                num_active || num_assigned > 0,
+                                Color32::from_rgb(0x7c, 0x3a, 0xed),
+                            ) {
+                                if num_active {
+                                    self.fold_pick_mode = FoldPickMode::None;
+                                    self.cam_3d.dragging_fold_number = None;
+                                    self.status = if num_assigned > 0 {
+                                        format!("Numerar dobleces cerrado ({num_assigned} área(s) numerada(s); pulsa Play para ver la animación).")
+                                    } else {
+                                        "Numerar dobleces cerrado.".into()
+                                    };
+                                } else {
+                                    self.picking_base = false;
+                                    self.picking_support = false;
+                                    self.parts.picking_face = false;
+                                    self.editing_artwork = false;
+                                    if self.view_mode == ViewMode::Mode2D {
+                                        self.view_mode = ViewMode::Split;
+                                    }
+                                    if self.numbered_fold_pts.is_empty() && self.fold_tracks.is_empty() {
+                                        if !self.animation_cleared || self.fold_progress > 0.0 {
+                                            self.push_fold_undo();
+                                        }
+                                        self.animation_cleared = true;
+                                        self.fold_auto_finish = false;
+                                        self.fold_progress = 0.0;
+                                    }
+                                    self.fold_animating = false;
+                                    self.fold_pick_mode = FoldPickMode::NumberFolds;
+                                    self.ensure_mesh_3d();
+                                    let foldable = self.planar.faces.len().saturating_sub(1);
+                                    self.status = format!(
+                                        "Numerar dobleces activo ({foldable} números disponibles): arrastra cada número sobre las áreas (puedes repetir números)."
+                                    );
+                                }
+                            }
+
                             // 3. Doblado manual (solo se doblan las áreas seleccionadas)
                             let man_picking = self.fold_pick_mode == FoldPickMode::ManualFold;
                             let man_lbl = if self.manual_fold_pts.is_empty() {
@@ -16419,6 +16595,7 @@ impl eframe::App for CadApp {
                                         .collect();
                                     self.animation_cleared = true;
                                     self.fold_order_pts.clear();
+                                    self.numbered_fold_pts.clear();
                                     self.fold_tracks.clear();
                                     self.fold_max_caps_pts.clear();
                                     self.selected_fold_track = None;
@@ -16448,6 +16625,7 @@ impl eframe::App for CadApp {
                             if opt_action_btn(ui, "Animación automática", Color32::from_rgb(0x16, 0xa3, 0x4a)) {
                                 self.push_fold_undo();
                                 self.animation_cleared = false;
+                                self.numbered_fold_pts.clear();
                                 self.manual_fold_enabled = false;
                                 self.manual_fold_pts.clear();
                                 self.base_fold_angles_pts.clear();
@@ -17029,6 +17207,13 @@ impl eframe::App for CadApp {
                 self.fold_pick_mode,
                 FoldPickMode::FoldOrder | FoldPickMode::ManualFold | FoldPickMode::NegativeFold
             );
+        let numbered_steps_3d = self.resolve_numbered_steps();
+        let numbered_folds_ui_3d = viewport_3d::NumberedFoldsUi {
+            active: self.fold_pick_mode == FoldPickMode::NumberFolds,
+            total_numbers: self.planar.faces.len().saturating_sub(1),
+            base_face_id: self.planar.base_face_id,
+            assignments: &numbered_steps_3d,
+        };
         let mut vp3d_res_split = viewport_3d::Viewport3DResult::default();
         self.mouse_over_3d = false;
 
@@ -17072,6 +17257,7 @@ impl eframe::App for CadApp {
                         &self.selected_keyframes,
                         show_fold_gizmo_3d,
                         picking_fold_axis_3d,
+                        numbered_folds_ui_3d,
                         self.light_canvas,
                         self.wireframe_3d,
                         &mut self.photorealistic_3d,
@@ -17143,6 +17329,7 @@ impl eframe::App for CadApp {
                         &self.selected_keyframes,
                         show_fold_gizmo_3d,
                         picking_fold_axis_3d,
+                        numbered_folds_ui_3d,
                         self.light_canvas,
                         self.wireframe_3d,
                         &mut self.photorealistic_3d,

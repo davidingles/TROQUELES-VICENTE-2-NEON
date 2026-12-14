@@ -343,3 +343,46 @@ fn bad_texture_is_rejected_before_replacing_the_document() {
     assert!(project::load(&path, 8192).is_err());
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn numbered_folds_assign_overwrite_reject_base_and_remove() {
+    let mut app = CadApp::default();
+    app.load_template_doc(
+        templates::generate_tray(&templates::TrayParams::default()),
+        "Bandeja",
+    );
+    app.planar
+        .ensure_updated_with_auto_base(&app.doc, app.preferred_base_pt, true);
+    let base_id = app.planar.base_face_id.expect("tray must have base");
+    let flaps: Vec<usize> = (0..app.planar.faces.len())
+        .filter(|&f| f != base_id)
+        .collect();
+    assert!(flaps.len() >= 3);
+
+    // Base face cannot be assigned a fold number
+    assert!(!app.assign_numbered_fold_face(base_id, 1));
+    assert!(app.resolve_numbered_steps().is_empty());
+
+    // Same number can be assigned to multiple areas (simultaneous folding)
+    assert!(app.assign_numbered_fold_face(flaps[0], 1));
+    assert!(app.assign_numbered_fold_face(flaps[1], 1));
+    assert_eq!(
+        app.resolve_numbered_steps(),
+        vec![(flaps[0], 1), (flaps[1], 1)]
+    );
+
+    // Dragging a new number onto an already-numbered area overwrites it
+    assert!(app.assign_numbered_fold_face(flaps[1], 2));
+    assert_eq!(
+        app.resolve_numbered_steps(),
+        vec![(flaps[0], 1), (flaps[1], 2)]
+    );
+
+    // Removing one area leaves the other intact
+    assert!(app.remove_numbered_fold_face(flaps[0]));
+    assert_eq!(app.resolve_numbered_steps(), vec![(flaps[1], 2)]);
+
+    // Clearing all resets everything
+    assert!(app.clear_all_numbered_folds());
+    assert!(app.resolve_numbered_steps().is_empty());
+}
