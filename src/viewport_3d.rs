@@ -3,6 +3,28 @@ use egui::{Align2, Color32, CursorIcon, FontId, Mesh, Painter, Pos2, Rect, RichT
 use crate::fold_3d::{BoardMaterial, FoldKeyframe, FoldedMesh3D, Hinge3D, Vec3};
 use crate::photo_3d::{PhotoArtworkRef, PhotoRenderParams, PhotoRenderer3D};
 
+/// Live on-canvas 3D controls for die-cut crease groove depth/width and studio lighting.
+#[derive(Debug, Clone, Copy)]
+pub struct StudioControls3D {
+    pub crease_depth: f64,
+    pub crease_width_scale: f64,
+    pub light_intensity: f32,
+    pub light_sharpness: f32,
+    pub panel_open: bool,
+}
+
+impl Default for StudioControls3D {
+    fn default() -> Self {
+        Self {
+            crease_depth: 0.72,
+            crease_width_scale: 1.25,
+            light_intensity: 1.0,
+            light_sharpness: 0.50,
+            panel_open: false,
+        }
+    }
+}
+
 /// GPU context required for live photorealistic 3D rendering inside the viewport.
 pub struct PhotoViewportContext<'a> {
     pub renderer: &'a mut PhotoRenderer3D,
@@ -44,6 +66,7 @@ pub struct Viewport3DResult {
     pub shift_track_time: Option<(usize, f64)>,
     pub master_timeline_interacted: bool,
     pub photorealistic_toggled: bool,
+    pub crease_changed: bool,
 }
 
 /// Active interactive drag state for the Blender-style 3D Hinge-Axis Rotation Gizmo.
@@ -1225,6 +1248,7 @@ pub fn show_3d_viewport(
     light_canvas: bool,
     wireframe: bool,
     photorealistic: &mut bool,
+    studio: &mut StudioControls3D,
     mut photo_ctx: Option<PhotoViewportContext<'_>>,
     exterior_texture: Option<(egui::TextureId, bool)>,
     corrugated_edge_tex: Option<egui::TextureId>,
@@ -1266,7 +1290,20 @@ pub fn show_3d_viewport(
         Pos2::new(rect.max.x - 128.0, rect.min.y + 4.0),
         Pos2::new(rect.max.x - 4.0, rect.min.y + 144.0),
     );
-    let over_corner_gizmo = hover_pos_now.map_or(false, |p| gizmo_guard_rect.contains(p));
+    // Compute top-left on-canvas Studio / Hendido controls rect & guard it from camera orbit/pick
+    let show_studio_overlay = rect.width() >= 250.0 && rect.height() >= 165.0;
+    let studio_w = if rect.width() < 370.0 { 178.0_f32 } else { 206.0_f32 };
+    let studio_h = if studio.panel_open { 132.0_f32 } else { 24.0_f32 };
+    let studio_panel_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + 10.0, rect.min.y + 46.0),
+        egui::vec2(studio_w.min((rect.width() - 144.0).max(110.0)), studio_h),
+    );
+    let over_studio_panel = show_studio_overlay
+        && hover_pos_now.map_or(false, |p| studio_panel_rect.expand(4.0).contains(p));
+    let any_widget_dragging = ui.ctx().dragged_id().is_some();
+    let over_corner_gizmo = hover_pos_now.map_or(false, |p| gizmo_guard_rect.contains(p))
+        || over_studio_panel
+        || any_widget_dragging;
 
     painter.rect_filled(
         rect,
@@ -1435,6 +1472,8 @@ pub fn show_3d_viewport(
                 material: pctx.material,
                 thickness_mm: pctx.thickness_mm,
                 light_studio: light_canvas,
+                light_intensity: studio.light_intensity,
+                light_sharpness: studio.light_sharpness,
                 artwork: pctx.artwork.as_ref().map(|a| PhotoArtworkRef {
                     pixels: a.pixels,
                     width: a.width,
@@ -1609,6 +1648,8 @@ pub fn show_3d_viewport(
                 material: pctx.material,
                 thickness_mm: pctx.thickness_mm,
                 light_studio: light_canvas,
+                light_intensity: studio.light_intensity,
+                light_sharpness: studio.light_sharpness,
                 artwork: pctx.artwork.as_ref().map(|a| PhotoArtworkRef {
                     pixels: a.pixels,
                     width: a.width,
@@ -1989,6 +2030,181 @@ pub fn show_3d_viewport(
     // 4. Clean 3D HUD overlay + interactive top-right 3D Axis Gizmo & Foto-realismo toggle
     let (_, photo_toggled) = draw_3d_axis_gizmo(ui, &painter, rect, cam, light_canvas, photorealistic);
     result.photorealistic_toggled = photo_toggled;
+    if photo_toggled && *photorealistic {
+        studio.panel_open = true;
+    }
+
+    // 4b. On-canvas 3D Studio & Crease Controls (Profundidad/Ancho hendido + Fuerza/Nitidez de luz)
+    if show_studio_overlay {
+        let panel_bg = if light_canvas {
+            Color32::from_rgba_unmultiplied(0xf1, 0xf5, 0xf9, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(0x0f, 0x17, 0x2a, 222)
+        };
+        let panel_border = if *photorealistic {
+            Color32::from_rgba_unmultiplied(0x2d, 0xd4, 0xbf, 150)
+        } else if light_canvas {
+            Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 170)
+        } else {
+            Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 165)
+        };
+        let txt_main = if light_canvas {
+            Color32::from_rgb(0x0f, 0x17, 0x2a)
+        } else {
+            Color32::from_rgb(0xe2, 0xe8, 0xf0)
+        };
+        let txt_sub = if light_canvas {
+            Color32::from_rgb(0x47, 0x55, 0x69)
+        } else {
+            Color32::from_rgb(0x94, 0xa3, 0xb8)
+        };
+
+        painter.rect_filled(studio_panel_rect, 7.0, panel_bg);
+        painter.rect_stroke(
+            studio_panel_rect,
+            7.0,
+            Stroke::new(1.0_f32, panel_border),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner_rect = studio_panel_rect.shrink2(egui::vec2(8.0, 4.0));
+        let mut s_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("canvas_3d_studio_controls")
+                .max_rect(inner_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        s_ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+        s_ui.visuals_mut().override_text_color = Some(txt_main);
+
+        s_ui.horizontal(|ui| {
+            let arrow = if studio.panel_open { "v" } else { ">" };
+            let hdr = ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{arrow} Hendido y Luz"))
+                        .size(11.5)
+                        .strong()
+                        .color(txt_main),
+                )
+                .frame(false),
+            );
+            if hdr
+                .on_hover_text("Mostrar u ocultar controles de hendido y luz en el lienzo 3D")
+                .clicked()
+            {
+                studio.panel_open = !studio.panel_open;
+            }
+            if studio.panel_open {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let rst = ui.add(
+                        egui::Button::new(RichText::new("Reset").size(10.0).color(txt_sub))
+                            .frame(false),
+                    );
+                    if rst
+                        .on_hover_text("Restaurar profundidad, ancho de hendido e iluminación por defecto")
+                        .clicked()
+                    {
+                        let open = studio.panel_open;
+                        *studio = StudioControls3D {
+                            panel_open: open,
+                            ..Default::default()
+                        };
+                        result.crease_changed = true;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+        });
+
+        if studio.panel_open {
+            let lbl_w = 62.0_f32;
+            let val_w = 34.0_f32;
+            let sl_w = (inner_rect.width() - lbl_w - val_w - 8.0).max(46.0);
+            s_ui.spacing_mut().slider_width = sl_w;
+
+            // 1. Profundidad del hendido
+            s_ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(lbl_w, 18.0),
+                    egui::Label::new(RichText::new("Prof. hend.").size(10.8).color(txt_sub)),
+                );
+                let mut depth_pct = (studio.crease_depth * 100.0).clamp(0.0, 92.0);
+                let r = ui
+                    .add(egui::Slider::new(&mut depth_pct, 0.0..=92.0).show_value(false))
+                    .on_hover_text("Profundidad con la que se hunden las líneas de hendido en el cartón 3D");
+                if r.changed() {
+                    studio.crease_depth = (depth_pct / 100.0).clamp(0.0, 0.92);
+                    result.crease_changed = true;
+                    ui.ctx().request_repaint();
+                }
+                ui.add_sized(
+                    egui::vec2(val_w, 18.0),
+                    egui::Label::new(RichText::new(format!("{:.0}%", depth_pct)).size(10.5).color(txt_main)),
+                );
+            });
+
+            // 2. Ancho del hendido
+            s_ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(lbl_w, 18.0),
+                    egui::Label::new(RichText::new("Ancho hend.").size(10.8).color(txt_sub)),
+                );
+                let mut w_scale = studio.crease_width_scale.clamp(0.25, 3.0);
+                let r = ui
+                    .add(egui::Slider::new(&mut w_scale, 0.25..=3.0).show_value(false))
+                    .on_hover_text("Amplitud / anchura del surco chafado del hendido en 3D");
+                if r.changed() {
+                    studio.crease_width_scale = w_scale.clamp(0.25, 3.0);
+                    result.crease_changed = true;
+                    ui.ctx().request_repaint();
+                }
+                ui.add_sized(
+                    egui::vec2(val_w, 18.0),
+                    egui::Label::new(RichText::new(format!("{:.1}x", w_scale)).size(10.5).color(txt_main)),
+                );
+            });
+
+            // 3. Fuerza / Intensidad de la luz de estudio
+            s_ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(lbl_w, 18.0),
+                    egui::Label::new(RichText::new("Luz fuerza").size(10.8).color(txt_sub)),
+                );
+                let mut int_pct = (studio.light_intensity * 100.0).clamp(40.0, 200.0);
+                let r = ui
+                    .add(egui::Slider::new(&mut int_pct, 40.0..=200.0).show_value(false))
+                    .on_hover_text("Intensidad / potencia de la iluminación de estudio (Foto-realismo y render JPG)");
+                if r.changed() {
+                    studio.light_intensity = (int_pct / 100.0).clamp(0.4, 2.0);
+                    ui.ctx().request_repaint();
+                }
+                ui.add_sized(
+                    egui::vec2(val_w, 18.0),
+                    egui::Label::new(RichText::new(format!("{:.0}%", int_pct)).size(10.5).color(txt_main)),
+                );
+            });
+
+            // 4. Nitidez / Difusión de la luz y sombras
+            s_ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(lbl_w, 18.0),
+                    egui::Label::new(RichText::new("Luz nitidez").size(10.8).color(txt_sub)),
+                );
+                let mut sharp_pct = (studio.light_sharpness * 100.0).clamp(0.0, 100.0);
+                let r = ui
+                    .add(egui::Slider::new(&mut sharp_pct, 0.0..=100.0).show_value(false))
+                    .on_hover_text("0% = luz muy difusa y sombras suaves · 100% = luz directa nítida y sombras marcadas");
+                if r.changed() {
+                    studio.light_sharpness = (sharp_pct / 100.0).clamp(0.0, 1.0);
+                    ui.ctx().request_repaint();
+                }
+                ui.add_sized(
+                    egui::vec2(val_w, 18.0),
+                    egui::Label::new(RichText::new(format!("{:.0}%", sharp_pct)).size(10.5).color(txt_main)),
+                );
+            });
+        }
+    }
 
     let hud_clip = Rect::from_min_max(rect.min, Pos2::new((rect.max.x - 130.0).max(rect.min.x + 80.0), rect.max.y));
     let hud_painter = painter.with_clip_rect(hud_clip);
@@ -3067,9 +3283,10 @@ mod tests {
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                 let mut photo_on = false;
+                let mut studio = StudioControls3D::default();
                 result = show_3d_viewport(ui, cam, &FoldedMesh3D::default(), progress,
                     &mut false, &mut 1.0, &mut false, &mut total, 2.0, &steps,
-                    Some(0), &[], true, false, false, false, &mut photo_on, None, None, None, None, None);
+                    Some(0), &[], true, false, false, false, &mut photo_on, &mut studio, None, None, None, None, None);
             });
         });
         (result, out)

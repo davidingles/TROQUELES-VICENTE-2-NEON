@@ -851,6 +851,7 @@ pub struct CadApp {
     pub board_material: BoardMaterial,
     pub wireframe_3d: bool,
     pub photorealistic_3d: bool,
+    pub studio_3d: viewport_3d::StudioControls3D,
     photo_renderer_3d: Option<PhotoRenderer3D>,
     corrugated_edge_single_tex: Option<egui::TextureHandle>,
     corrugated_edge_double_tex: Option<egui::TextureHandle>,
@@ -1099,6 +1100,7 @@ impl Default for CadApp {
             board_material: BoardMaterial::KraftKraft,
             wireframe_3d: false,
             photorealistic_3d: false,
+            studio_3d: viewport_3d::StudioControls3D::default(),
             photo_renderer_3d: None,
             corrugated_edge_single_tex: None,
             corrugated_edge_double_tex: None,
@@ -9723,6 +9725,8 @@ public class MapiHelper {{\n\
                 keyframe_tracks: &kf_specs,
                 max_caps_deg: &max_caps,
                 artwork: None,
+                crease_depth: Some(self.studio_3d.crease_depth),
+                crease_width_scale: Some(self.studio_3d.crease_width_scale),
             },
         )
     }
@@ -10359,6 +10363,8 @@ public class MapiHelper {{\n\
         self.fold_progress.to_bits().hash(&mut hasher);
         self.board_thickness_mm.to_bits().hash(&mut hasher);
         self.board_material.hash(&mut hasher);
+        self.studio_3d.crease_depth.to_bits().hash(&mut hasher);
+        self.studio_3d.crease_width_scale.to_bits().hash(&mut hasher);
         support_root.hash(&mut hasher);
         fold_order_ids.hash(&mut hasher);
         negative_ids.hash(&mut hasher);
@@ -10419,6 +10425,8 @@ public class MapiHelper {{\n\
                     keyframe_tracks: &kf_specs,
                     max_caps_deg: &max_caps,
                     artwork: artwork_xf,
+                    crease_depth: Some(self.studio_3d.crease_depth),
+                    crease_width_scale: Some(self.studio_3d.crease_width_scale),
                 },
             );
             self.mesh_3d_key = key;
@@ -10499,6 +10507,8 @@ public class MapiHelper {{\n\
                 keyframe_tracks: &kf_specs,
                 max_caps_deg: &max_caps,
                 artwork: artwork_xf,
+                crease_depth: Some(self.studio_3d.crease_depth),
+                crease_width_scale: Some(self.studio_3d.crease_width_scale),
             },
             final_prog,
             artwork_img,
@@ -10697,6 +10707,8 @@ public class MapiHelper {{\n\
             material: self.board_material,
             thickness_mm: self.board_thickness_mm,
             light_studio: self.light_canvas,
+            light_intensity: self.studio_3d.light_intensity,
+            light_sharpness: self.studio_3d.light_sharpness,
             artwork: art_ref,
             hovered_face_id: None,
             active_face_id: None,
@@ -13357,7 +13369,7 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if is_open || hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if is_open || hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_floppy_icon(p, rect.shrink(3.0), green_ico);
-                        let resp = resp.on_hover_text("Guardar proyecto (Ctrl+S) / Exportar a SVG, DXF, PDF, GLB, OBJ, Blender o Render 3D JPG");
+                        let resp = resp.on_hover_text("Guardar proyecto (Ctrl+S) / Exportar a SVG, DXF, PDF, GLB, Blender o Render 3D JPG");
                         if resp.clicked() {
                             ui.data_mut(|d| d.insert_temp(save_idx_id, 0usize));
                             ui.memory_mut(|m| m.toggle_popup(save_popup_id));
@@ -13369,7 +13381,7 @@ impl eframe::App for CadApp {
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                let save_items: [(&str, &str, &str, Color32); 10] = [
+                                let save_items: [(&str, &str, &str, Color32); 9] = [
                                     (
                                         "TV2",
                                         "Guardar proyecto…  Ctrl+S",
@@ -13399,12 +13411,6 @@ impl eframe::App for CadApp {
                                         "Guardar 3D (.glb)",
                                         "Texturas, animación y posición final",
                                         Color32::from_rgb(0x0d, 0x94, 0x88),
-                                    ),
-                                    (
-                                        "OBJ",
-                                        "Exportar malla (.obj)",
-                                        "Modelo 3D en la posición actual",
-                                        Color32::from_rgb(0x03, 0x84, 0xa2),
                                     ),
                                     (
                                         "BLD",
@@ -13499,7 +13505,7 @@ impl eframe::App for CadApp {
                                         };
 
                                         for (idx, (badge, title, subtitle, accent)) in save_items.iter().enumerate() {
-                                            if idx == 1 || idx == 4 || idx == 9 {
+                                            if idx == 1 || idx == 4 || idx == 8 {
                                                 ui.separator();
                                             }
                                             let is_sel = idx == sel_idx;
@@ -13592,11 +13598,10 @@ impl eframe::App for CadApp {
                             Some(2) => self.action_export_dxf(),
                             Some(3) => self.show_pdf_modal = true,
                             Some(4) => self.action_export_glb(),
-                            Some(5) => self.action_export_obj(),
-                            Some(6) => self.action_export_blend(),
-                            Some(7) => self.action_export_jpg_3d(),
-                            Some(8) => self.open_publish_modal(),
-                            Some(9) => self.action_load_artwork(ctx),
+                            Some(5) => self.action_export_blend(),
+                            Some(6) => self.action_export_jpg_3d(),
+                            Some(7) => self.open_publish_modal(),
+                            Some(8) => self.action_load_artwork(ctx),
                             _ => {}
                         }
                     }
@@ -17048,6 +17053,7 @@ impl eframe::App for CadApp {
                         self.light_canvas,
                         self.wireframe_3d,
                         &mut self.photorealistic_3d,
+                        &mut self.studio_3d,
                         photo_ctx,
                         exterior_tex_3d,
                         corrugated_edge_tex_3d,
@@ -17067,7 +17073,7 @@ impl eframe::App for CadApp {
                 "Foto-realismo 3D desactivado (vista CAD estándar).".into()
             };
         }
-        let split_changed = self.apply_viewport_3d_result(vp3d_res_split);
+        let split_changed = self.apply_viewport_3d_result(vp3d_res_split) || vp3d_res_split.crease_changed;
         if split_changed
             || (self.fold_progress - prev_fold_progress).abs() > 1e-9
             || self.fold_animating != prev_fold_animating
@@ -17113,6 +17119,7 @@ impl eframe::App for CadApp {
                         self.light_canvas,
                         self.wireframe_3d,
                         &mut self.photorealistic_3d,
+                        &mut self.studio_3d,
                         photo_ctx,
                         exterior_tex_3d,
                         corrugated_edge_tex_3d,
@@ -17129,7 +17136,7 @@ impl eframe::App for CadApp {
                             "Foto-realismo 3D desactivado (vista CAD estándar).".into()
                         };
                     }
-                    let full_changed = self.apply_viewport_3d_result(res);
+                    let full_changed = self.apply_viewport_3d_result(res) || res.crease_changed;
                     if full_changed
                         || (self.fold_progress - prev_fp).abs() > 1e-9
                         || self.fold_animating != prev_fa

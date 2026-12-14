@@ -8,8 +8,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageEncoder};
 
 use crate::fold_3d::{
-    BoardMaterial, FoldedMesh3D, Vec3, BOARD_BROWN_BYTES, BOARD_EDGE_PHOTO_BYTES,
-    BOARD_TAN_BYTES, BOARD_WHITE_BYTES, CORRUGADO_DOUBLE_BYTES,
+    BoardMaterial, FoldedMesh3D, Vec3, BOARD_EDGE_PHOTO_BYTES, CORRUGADO_DOUBLE_BYTES,
 };
 use crate::viewport_3d::Camera3D;
 
@@ -40,7 +39,7 @@ struct SceneUniforms {
     fill_dir: [f32; 4],     // xyz = unit dir to fill light, w = intensity
     rim_dir: [f32; 4],      // xyz = unit dir to rim light, w = intensity
     params0: [f32; 4],      // x = material_mode, y = has_artwork, z = art_multiply, w = art_opacity
-    params1: [f32; 4],      // x = is_double_wall, y = light_studio, z = flute_pitch_mm, w = exposure
+    params1: [f32; 4],      // x = is_double_wall, y = light_studio, z = light_sharpness (0..1), w = exposure
     highlight: [i32; 4],    // x = hovered_face_id, y = active_face_id, z = is_export, w = 0
 }
 
@@ -69,6 +68,8 @@ pub struct PhotoRenderParams<'a> {
     pub material: BoardMaterial,
     pub thickness_mm: f64,
     pub light_studio: bool,
+    pub light_intensity: f32,
+    pub light_sharpness: f32,
     pub artwork: Option<PhotoArtworkRef<'a>>,
     pub hovered_face_id: Option<usize>,
     pub active_face_id: Option<usize>,
@@ -305,13 +306,18 @@ impl PhotoRenderer3D {
             ],
         });
 
-        // Upload authentic ArtiosCAD cardboard & corrugated textures with full CPU mipmaps
+        // Synthesize seamless 512x512 pure Kraft & White paper fiber textures (zero flute stripes!)
+        // + real photographic corrugated cut-edge textures with full CPU mipmaps
+        let kraft_ext_px = generate_kraft_paper_rgba(512, 0x51A7_9E31, false);
+        let kraft_int_px = generate_kraft_paper_rgba(512, 0x9B42_C17D, true);
+        let white_px = generate_white_paper_rgba(512, 0x73D1_4A29);
+
         let (tex_kraft_ext, tex_kraft_ext_view) =
-            upload_encoded_texture_mipmapped(dev, q, "kraft_ext", BOARD_BROWN_BYTES, [180, 138, 92, 255]);
+            upload_rgba_texture(dev, q, "kraft_paper_ext", &kraft_ext_px, 512, 512, true);
         let (tex_kraft_int, tex_kraft_int_view) =
-            upload_encoded_texture_mipmapped(dev, q, "kraft_int", BOARD_TAN_BYTES, [196, 158, 112, 255]);
+            upload_rgba_texture(dev, q, "kraft_paper_int", &kraft_int_px, 512, 512, true);
         let (tex_white, tex_white_view) =
-            upload_encoded_texture_mipmapped(dev, q, "white_board", BOARD_WHITE_BYTES, [242, 244, 248, 255]);
+            upload_rgba_texture(dev, q, "white_paper", &white_px, 512, 512, true);
         let (tex_edge_single, tex_edge_single_view) =
             upload_encoded_texture_mipmapped(dev, q, "edge_single", BOARD_EDGE_PHOTO_BYTES, [140, 102, 64, 255]);
         let (tex_edge_double, tex_edge_double_view) =
@@ -812,30 +818,27 @@ impl PhotoRenderer3D {
             None => (0.0_f32, 0.0_f32, 0.0_f32),
         };
         let is_double = if params.thickness_mm >= 5.5 { 1.0_f32 } else { 0.0_f32 };
-        let flute_pitch_mm = if params.thickness_mm <= 2.0 {
-            3.4_f32
-        } else if params.thickness_mm <= 3.6 {
-            6.2_f32
-        } else if params.thickness_mm <= 5.2 {
-            8.0_f32
-        } else {
-            9.2_f32
-        };
+        let intensity = params.light_intensity.clamp(0.35, 2.2);
+        let sharpness = params.light_sharpness.clamp(0.0, 1.0);
+        // Sharpness shifts studio lighting smoothly from soft diffuse softbox (0.0) to crisp directional spotlight (1.0)
+        let key_w = (1.65 + 1.25 * sharpness) * intensity;
+        let fill_w = (0.95 - 0.55 * sharpness) * intensity;
+        let rim_w = (0.60 + 0.58 * sharpness) * intensity;
 
         let uniforms = SceneUniforms {
             view_proj,
             light_view_proj,
             cam_pos: [eye.x as f32, eye.y as f32, eye.z as f32, radius as f32],
             model_center: [center.x as f32, center.y as f32, center.z as f32, floor_z as f32],
-            key_dir: [key_dir.x as f32, key_dir.y as f32, key_dir.z as f32, 2.25],
-            fill_dir: [fill_dir.x as f32, fill_dir.y as f32, fill_dir.z as f32, 0.62],
-            rim_dir: [rim_dir.x as f32, rim_dir.y as f32, rim_dir.z as f32, 0.88],
+            key_dir: [key_dir.x as f32, key_dir.y as f32, key_dir.z as f32, key_w],
+            fill_dir: [fill_dir.x as f32, fill_dir.y as f32, fill_dir.z as f32, fill_w],
+            rim_dir: [rim_dir.x as f32, rim_dir.y as f32, rim_dir.z as f32, rim_w],
             params0: [mat_mode, has_art, art_mul, art_op],
             params1: [
                 is_double,
                 if params.light_studio { 1.0 } else { 0.0 },
-                flute_pitch_mm,
-                1.04,
+                sharpness,
+                1.04 * intensity.powf(0.28),
             ],
             highlight: [
                 if params.is_export {
@@ -1036,6 +1039,8 @@ impl PhotoRenderer3D {
             material: params.material,
             thickness_mm: params.thickness_mm,
             light_studio: params.light_studio,
+            light_intensity: params.light_intensity,
+            light_sharpness: params.light_sharpness,
             artwork: params.artwork.as_ref().map(|a| PhotoArtworkRef {
                 pixels: a.pixels,
                 width: a.width,
@@ -1180,6 +1185,205 @@ fn create_tex_bind_group(
     })
 }
 
+#[inline]
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+#[inline]
+fn tileable_value_noise(u: f32, v: f32, period: u32, seed: u32) -> f32 {
+    let x = u * (period as f32);
+    let y = v * (period as f32);
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+
+    let p = period as i32;
+    let ix0 = x0.rem_euclid(p) as u32;
+    let iy0 = y0.rem_euclid(p) as u32;
+    let ix1 = (ix0 + 1) % period;
+    let iy1 = (iy0 + 1) % period;
+
+    let sample = |ix: u32, iy: u32| -> f32 {
+        let h = hash_u32(ix.wrapping_mul(374_761_393) ^ iy.wrapping_mul(668_265_263) ^ seed);
+        (h & 0xFFFF) as f32 / 65535.0
+    };
+    let n00 = sample(ix0, iy0);
+    let n10 = sample(ix1, iy0);
+    let n01 = sample(ix0, iy1);
+    let n11 = sample(ix1, iy1);
+    let nx0 = n00 + (n10 - n00) * sx;
+    let nx1 = n01 + (n11 - n01) * sx;
+    nx0 + (nx1 - nx0) * sy
+}
+
+#[inline]
+fn tileable_fbm(u: f32, v: f32, seed: u32) -> f32 {
+    let mut sum = 0.0_f32;
+    let mut amp = 0.48_f32;
+    let mut norm = 0.0_f32;
+    let periods = [4u32, 8, 16, 32, 64, 128];
+    for (i, &per) in periods.iter().enumerate() {
+        sum += tileable_value_noise(u, v, per, seed.wrapping_add((i as u32).wrapping_mul(0x9E37_79B9))) * amp;
+        norm += amp;
+        amp *= 0.52;
+    }
+    sum / norm
+}
+
+/// Synthesizes a seamless 512x512 pure Kraft paper texture (cellulose fibers, organic recycled
+/// pulp mottling, tiny natural flecks — NO corrugated flutes or vertical stripes).
+fn generate_kraft_paper_rgba(size: u32, seed: u32, interior: bool) -> Vec<u8> {
+    let s = size as usize;
+    let mut buf = vec![0.0_f32; s * s * 3];
+    let inv = 1.0 / (size as f32);
+
+    // Rich natural unbleached Kraft base (slightly warmer/lighter on interior liner)
+    let (base_r, base_g, base_b) = if interior {
+        (194.0_f32, 158.0_f32, 118.0_f32)
+    } else {
+        (182.0_f32, 144.0_f32, 102.0_f32)
+    };
+
+    for y in 0..s {
+        let v = (y as f32) * inv;
+        for x in 0..s {
+            let u = (x as f32) * inv;
+            let n_macro = tileable_fbm(u, v, seed) - 0.5;
+            let n_fine = tileable_value_noise(u, v, 192, seed ^ 0xA5A5_1234) - 0.5;
+            let grain = (hash_u32((x as u32) ^ (y as u32).wrapping_mul(73856093) ^ seed) & 0xFF) as f32 / 255.0 - 0.5;
+            let delta = n_macro * 24.0 + n_fine * 10.0 + grain * 5.0;
+            let warm_shift = n_macro * 5.0;
+            let idx = (y * s + x) * 3;
+            buf[idx] = base_r + delta + warm_shift;
+            buf[idx + 1] = base_g + delta * 0.88 + warm_shift * 0.4;
+            buf[idx + 2] = base_b + delta * 0.72 - warm_shift * 0.3;
+        }
+    }
+
+    // Stamp isotropic interlocking cellulose micro-fibers (toroidally wrapped for 100% seamless tiling)
+    let mut rng = seed ^ 0x1357_9BDF;
+    let mut next_f32 = || -> f32 {
+        rng = hash_u32(rng.wrapping_add(0x9E37_79B9));
+        (rng & 0xFFFF) as f32 / 65535.0
+    };
+
+    let n_fibers = 2200usize;
+    for _ in 0..n_fibers {
+        let cx = next_f32() * (size as f32);
+        let cy = next_f32() * (size as f32);
+        let ang = next_f32() * std::f32::consts::TAU;
+        let len = 4.0 + next_f32() * 13.0;
+        let dx = ang.cos();
+        let dy = ang.sin();
+        let is_dark = next_f32() < 0.54;
+        let strength = if is_dark {
+            -(7.0 + next_f32() * 14.0)
+        } else {
+            6.0 + next_f32() * 12.0
+        };
+        let steps = (len.ceil() as usize).max(3);
+        for st in 0..=steps {
+            let t = (st as f32) / (steps as f32) - 0.5;
+            let falloff = 1.0 - (t * 2.0).abs() * 0.65;
+            let px = (cx + dx * len * t).rem_euclid(size as f32) as usize % s;
+            let py = (cy + dy * len * t).rem_euclid(size as f32) as usize % s;
+            let idx = (py * s + px) * 3;
+            let w = strength * falloff;
+            buf[idx] += w;
+            buf[idx + 1] += w * 0.86;
+            buf[idx + 2] += w * 0.68;
+        }
+    }
+
+    // Subtle tiny recycled kraft pulp flecks
+    for _ in 0..550 {
+        let px = (next_f32() * (size as f32)) as usize % s;
+        let py = (next_f32() * (size as f32)) as usize % s;
+        let dark = next_f32() < 0.72;
+        let d = if dark { -(16.0 + next_f32() * 20.0) } else { 10.0 + next_f32() * 12.0 };
+        let idx = (py * s + px) * 3;
+        buf[idx] += d;
+        buf[idx + 1] += d * 0.85;
+        buf[idx + 2] += d * 0.65;
+    }
+
+    let mut rgba = Vec::with_capacity(s * s * 4);
+    for px in buf.chunks_exact(3) {
+        rgba.push(px[0].clamp(0.0, 255.0) as u8);
+        rgba.push(px[1].clamp(0.0, 255.0) as u8);
+        rgba.push(px[2].clamp(0.0, 255.0) as u8);
+        rgba.push(255);
+    }
+    rgba
+}
+
+/// Synthesizes a seamless 512x512 pure matte white paper/cardstock texture
+/// (fine uncoated paper tooth & delicate micro-fibers — NO corrugated flutes or stripes).
+fn generate_white_paper_rgba(size: u32, seed: u32) -> Vec<u8> {
+    let s = size as usize;
+    let mut buf = vec![0.0_f32; s * s * 3];
+    let inv = 1.0 / (size as f32);
+
+    for y in 0..s {
+        let v = (y as f32) * inv;
+        for x in 0..s {
+            let u = (x as f32) * inv;
+            let n_macro = tileable_fbm(u, v, seed) - 0.5;
+            let n_fine = tileable_value_noise(u, v, 192, seed ^ 0x5A5A_7711) - 0.5;
+            let grain = (hash_u32((x as u32) ^ (y as u32).wrapping_mul(19349663) ^ seed) & 0xFF) as f32 / 255.0 - 0.5;
+            let delta = n_macro * 7.5 + n_fine * 5.0 + grain * 3.5;
+            let idx = (y * s + x) * 3;
+            buf[idx] = 243.0 + delta;
+            buf[idx + 1] = 244.0 + delta;
+            buf[idx + 2] = 246.0 + delta * 0.96;
+        }
+    }
+
+    let mut rng = seed ^ 0x2468_ACE1;
+    let mut next_f32 = || -> f32 {
+        rng = hash_u32(rng.wrapping_add(0x9E37_79B9));
+        (rng & 0xFFFF) as f32 / 65535.0
+    };
+
+    for _ in 0..1100 {
+        let cx = next_f32() * (size as f32);
+        let cy = next_f32() * (size as f32);
+        let ang = next_f32() * std::f32::consts::TAU;
+        let len = 3.0 + next_f32() * 9.0;
+        let dx = ang.cos();
+        let dy = ang.sin();
+        let strength = if next_f32() < 0.5 { -4.5 } else { 3.5 };
+        let steps = (len.ceil() as usize).max(3);
+        for st in 0..=steps {
+            let t = (st as f32) / (steps as f32) - 0.5;
+            let px = (cx + dx * len * t).rem_euclid(size as f32) as usize % s;
+            let py = (cy + dy * len * t).rem_euclid(size as f32) as usize % s;
+            let idx = (py * s + px) * 3;
+            buf[idx] += strength;
+            buf[idx + 1] += strength;
+            buf[idx + 2] += strength * 0.96;
+        }
+    }
+
+    let mut rgba = Vec::with_capacity(s * s * 4);
+    for px in buf.chunks_exact(3) {
+        rgba.push(px[0].clamp(0.0, 255.0) as u8);
+        rgba.push(px[1].clamp(0.0, 255.0) as u8);
+        rgba.push(px[2].clamp(0.0, 255.0) as u8);
+        rgba.push(255);
+    }
+    rgba
+}
+
 fn upload_encoded_texture_mipmapped(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1305,6 +1509,8 @@ fn hash_live_state(params: &PhotoRenderParams<'_>, w: u32, h: u32) -> u64 {
     params.material.hash(&mut hasher);
     params.thickness_mm.to_bits().hash(&mut hasher);
     params.light_studio.hash(&mut hasher);
+    params.light_intensity.to_bits().hash(&mut hasher);
+    params.light_sharpness.to_bits().hash(&mut hasher);
     params.hovered_face_id.hash(&mut hasher);
     params.active_face_id.hash(&mut hasher);
     if let Some(a) = &params.artwork {
@@ -1710,12 +1916,12 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     let art_opacity = u.params0.w;
     let is_double_wall = u.params1.x > 0.5;
     let light_studio = u.params1.y;
-    let flute_pitch = max(u.params1.z, 2.5);
+    let light_sharpness = clamp(u.params1.z, 0.0, 1.0);
     let exposure = u.params1.w;
 
-    // Sample all material textures in uniform control flow for full hardware anisotropic mipmaps
-    let tile_uv = in.board_uv / 68.0;
-    let fine_uv = in.board_uv / 24.0;
+    // Seamless physical-scale pure paper fiber tile UVs (NO flute stripes on flat surfaces!)
+    let tile_uv = in.board_uv / 92.0;
+    let fine_uv = in.board_uv / 31.0;
     let e_uv = vec2<f32>(in.uv.x, clamp(in.uv.y, 0.02, 0.98));
     let art_uv_clamped = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
@@ -1771,41 +1977,32 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
         let is_white_side = (mat_mode < 0.5) || (mat_mode < 1.5 && is_ext);
 
         if (is_white_side) {
-            // Crisp matte gallery white linerboard with subtle natural paper grain
-            albedo = mix(s_white_m, s_white_f, 0.28) * vec3<f32>(0.88, 0.89, 0.905);
-            roughness = 0.72;
-            f0 = vec3<f32>(0.044);
-            sheen = 0.26;
-            let paper_lum = dot(mix(s_white_m, s_white_f, 0.5), vec3<f32>(0.333));
-            let flute_wave = sin(in.board_uv.x * TAU / flute_pitch) * 0.20;
-            micro_height = paper_lum * 0.65 + flute_wave;
-            bump_strength = 0.11;
+            // Pure matte white paper cardstock (fine organic paper grain, zero flute stripes!)
+            let w_tex = mix(s_white_m, s_white_f, 0.36);
+            albedo = w_tex * vec3<f32>(0.90, 0.905, 0.915);
+            roughness = 0.74;
+            f0 = vec3<f32>(0.042);
+            sheen = 0.24;
+            micro_height = dot(w_tex, vec3<f32>(0.333));
+            bump_strength = 0.095;
         } else if (is_ext) {
-            // Authentic natural Kraft cardboard exterior (ArtiosCAD boardbrown.jpg, rich earthy kraft tone)
-            let k_raw = mix(s_kraft_ext_m, s_kraft_ext_f, 0.32);
-            let k_lum = dot(k_raw, vec3<f32>(0.299, 0.587, 0.114));
-            let k_natural = mix(vec3<f32>(k_lum), k_raw, 0.84);
-            albedo = k_natural * vec3<f32>(0.74, 0.69, 0.62);
+            // Pure natural Kraft paper exterior (interlocking cellulose fibers & pulp grain, zero flute stripes!)
+            let k_tex = mix(s_kraft_ext_m, s_kraft_ext_f, 0.36);
+            albedo = k_tex * vec3<f32>(0.88, 0.85, 0.81);
             roughness = 0.86;
             f0 = vec3<f32>(0.032);
-            sheen = 0.68;
-            let paper_lum = dot(k_raw, vec3<f32>(0.333));
-            let flute_wave = sin(in.board_uv.x * TAU / flute_pitch) * 0.28;
-            micro_height = paper_lum * 0.95 + flute_wave;
-            bump_strength = 0.17;
+            sheen = 0.65;
+            micro_height = dot(k_tex, vec3<f32>(0.333));
+            bump_strength = 0.16;
         } else {
-            // Authentic Kraft interior linerboard (ArtiosCAD boardtan.jpg)
-            let k_raw = mix(s_kraft_int_m, s_kraft_int_f, 0.32);
-            let k_lum = dot(k_raw, vec3<f32>(0.299, 0.587, 0.114));
-            let k_natural = mix(vec3<f32>(k_lum), k_raw, 0.86);
-            albedo = k_natural * vec3<f32>(0.78, 0.73, 0.66);
+            // Pure natural Kraft paper interior liner (zero flute stripes!)
+            let k_tex = mix(s_kraft_int_m, s_kraft_int_f, 0.36);
+            albedo = k_tex * vec3<f32>(0.90, 0.87, 0.83);
             roughness = 0.88;
             f0 = vec3<f32>(0.030);
-            sheen = 0.60;
-            let paper_lum = dot(k_raw, vec3<f32>(0.333));
-            let flute_wave = sin(in.board_uv.x * TAU / flute_pitch) * 0.25;
-            micro_height = paper_lum * 0.88 + flute_wave;
-            bump_strength = 0.15;
+            sheen = 0.58;
+            micro_height = dot(k_tex, vec3<f32>(0.333));
+            bump_strength = 0.14;
         }
 
         // Apply Exterior Printed Artwork (respecting multiply vs opaque satin print!)
@@ -1836,10 +2033,12 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     // Apply per-pixel micro-fiber & flute washboarding bump normal!
     let n_bumped = perturb_normal_from_height(n, in.world_pos, micro_height, bump_strength);
 
-    // 16-tap PCF Soft Shadow from Key Softbox
-    let shadow = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, 2.6);
-    // Keep soft light bounce inside shadows so creases & inner flaps remain readable and rich
-    let key_vis = mix(0.14, 1.0, shadow);
+    // 16-tap PCF Soft Shadow from Key Softbox (penumbra width controlled by light_sharpness!)
+    let box_shadow_r = mix(5.2, 0.85, light_sharpness);
+    let shadow = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, box_shadow_r);
+    // Diffuse light has softer shadow depth; crisp spotlight has deeper shadow contrast
+    let shadow_floor_vis = mix(0.32, 0.08, light_sharpness);
+    let key_vis = mix(shadow_floor_vis, 1.0, shadow);
 
     let key_l = normalize(u.key_dir.xyz);
     let fill_l = normalize(u.fill_dir.xyz);
@@ -1854,10 +2053,11 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     color += eval_dir_light(n_bumped, v, fill_l, fill_rad, albedo, roughness, f0, sheen);
     color += eval_dir_light(n_bumped, v, rim_l, rim_rad, albedo, roughness, f0, sheen);
 
-    // Hemisphere Studio Environment Bounce + Softbox IBL Specular
+    // Hemisphere Studio Environment Bounce + Softbox IBL Specular (scaled by diffuse vs sharp mode)
+    let amb_scale = mix(1.32, 0.72, light_sharpness);
     let hemi_t = clamp(n_bumped.z * 0.5 + 0.5, 0.0, 1.0);
-    let sky_amb = mix(vec3<f32>(0.28, 0.31, 0.38), vec3<f32>(0.40, 0.43, 0.48), light_studio);
-    let grd_amb = mix(vec3<f32>(0.09, 0.085, 0.085), vec3<f32>(0.19, 0.185, 0.18), light_studio);
+    let sky_amb = mix(vec3<f32>(0.28, 0.31, 0.38), vec3<f32>(0.40, 0.43, 0.48), light_studio) * amb_scale;
+    let grd_amb = mix(vec3<f32>(0.09, 0.085, 0.085), vec3<f32>(0.19, 0.185, 0.18), light_studio) * amb_scale;
     let hemi_irrad = mix(grd_amb, sky_amb, hemi_t);
 
     // Ground contact occlusion near floor_z
@@ -1894,10 +2094,14 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
 @fragment
 fn fs_floor(in: VertexOut) -> @location(0) vec4<f32> {
     let n = vec3<f32>(0.0, 0.0, 1.0);
-    // Dual-penumbra soft studio floor shadow: wide softbox penumbra + crisp contact umbra
-    let shadow_wide  = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, 6.2);
-    let shadow_mid   = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, 2.4);
-    let shadow_tight = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, 0.9);
+    let light_sharpness = clamp(u.params1.z, 0.0, 1.0);
+    // Dual-penumbra soft studio floor shadow dynamically tuned by light_sharpness (0=diffuse, 1=crisp)
+    let r_wide  = mix(9.5, 1.6, light_sharpness);
+    let r_mid   = mix(4.2, 0.85, light_sharpness);
+    let r_tight = mix(1.8, 0.35, light_sharpness);
+    let shadow_wide  = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, r_wide);
+    let shadow_mid   = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, r_mid);
+    let shadow_tight = sample_shadow_pcf(in.light_clip, n, in.clip_pos.xy, r_tight);
     let shadow_factor = 1.0 - (shadow_wide * 0.45 + shadow_mid * 0.35 + shadow_tight * 0.20);
 
     // Smooth radial fade so the floor plane blends invisibly into the studio cyclorama
@@ -1906,13 +2110,13 @@ fn fs_floor(in: VertexOut) -> @location(0) vec4<f32> {
     let radial_fade = 1.0 - smoothstep(rad * 1.6, rad * 5.0, d_xy);
 
     // Soft ambient studio occlusion pool right under the object's footprint
-    let under_pool = (1.0 - smoothstep(rad * 0.25, rad * 1.25, d_xy)) * 0.22;
+    let under_pool = (1.0 - smoothstep(rad * 0.25, rad * 1.25, d_xy)) * mix(0.28, 0.15, light_sharpness);
 
     let light_studio = u.params1.y;
-    let max_opacity = mix(0.76, 0.48, light_studio);
+    let max_opacity = mix(0.76, 0.48, light_studio) * mix(0.78, 1.15, light_sharpness);
     // Fade studio floor out cleanly when orbiting below the table to inspect the box underside
     let cam_above = smoothstep(0.0, 10.0, u.cam_pos.z - u.model_center.w);
-    let alpha = clamp((shadow_factor * max_opacity + under_pool * max_opacity * 0.60) * radial_fade * cam_above, 0.0, 0.82);
+    let alpha = clamp((shadow_factor * max_opacity + under_pool * max_opacity * 0.60) * radial_fade * cam_above, 0.0, 0.85);
 
     // Cool-neutral studio shadow tint (slate-blue in light studio, deep obsidian in dark studio)
     let shadow_col = mix(vec3<f32>(0.002, 0.004, 0.008), vec3<f32>(0.035, 0.048, 0.072), light_studio);
@@ -1995,6 +2199,8 @@ mod tests {
                 material: mat,
                 thickness_mm: 3.0,
                 light_studio,
+                light_intensity: 1.0,
+                light_sharpness: 0.5,
                 artwork: None,
                 hovered_face_id: None,
                 active_face_id: None,

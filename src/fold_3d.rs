@@ -9,9 +9,6 @@ use crate::planar::PlanarGraph;
 
 pub const CORRUGADO_SINGLE_BYTES: &[u8] = include_bytes!("../assets/corrugado.png");
 pub const CORRUGADO_DOUBLE_BYTES: &[u8] = include_bytes!("../assets/boardedge_double.jpg");
-pub const BOARD_BROWN_BYTES: &[u8] = include_bytes!("../assets/textures/boardbrown.jpg");
-pub const BOARD_TAN_BYTES: &[u8] = include_bytes!("../assets/textures/boardtan.jpg");
-pub const BOARD_WHITE_BYTES: &[u8] = include_bytes!("../assets/textures/whiteboard3.jpg");
 pub const BOARD_EDGE_PHOTO_BYTES: &[u8] = include_bytes!("../assets/textures/boardedge3.jpg");
 
 /// 3D vector in millimeters (f64 precision). +X right, +Y back/up in 2D plan, +Z up off table.
@@ -401,6 +398,10 @@ pub struct FoldOptions<'a> {
     pub max_caps_deg: &'a [(usize, f64)],
     /// Optional 2D artwork transform for UV projection on exterior faces.
     pub artwork: Option<ArtworkTransform>,
+    /// Optional die-cut crease crush depth (`0.0` = flat, `0.72` = default, up to `0.94` = deep groove).
+    pub crease_depth: Option<f64>,
+    /// Optional die-cut crease width multiplier relative to board thickness (`1.25` = default).
+    pub crease_width_scale: Option<f64>,
 }
 
 /// Computes the exact current fold angle (in radians) for every face in `planar`
@@ -1110,8 +1111,9 @@ pub fn build_folded_mesh_with_options(
     let z_lift = Vec3::new(0.0, 0.0, half_t);
 
     // Authentic die-cut crease crushing parameters ("hendido chafado por ambas caras")
-    let crush_depth = 0.72_f64;
-    let crease_w = (eff_thickness * 1.25).max(0.8);
+    let crush_depth = opts.crease_depth.unwrap_or(0.72).clamp(0.0, 0.94);
+    let crease_w_scale = opts.crease_width_scale.unwrap_or(1.25).clamp(0.2, 3.5);
+    let crease_w = (eff_thickness * crease_w_scale).max(0.4);
 
     // Flute direction is ALWAYS vertical (along the 2D Y axis):
     // Edge UVs sample global X divided by the flute texture's visual wave span so horizontal cut edges
@@ -1322,7 +1324,8 @@ pub fn build_folded_mesh_with_options(
             }
         }
 
-        // 3. Corrugated cardboard thickness side walls (subdivided near creases to follow pinched profile!)
+        // 3. Corrugated cardboard thickness side walls ONLY on real cut edges & cut holes/islands
+        //    (NEVER on fold hinges — fold hinges are bridged seamlessly as continuous outer & inner skins!).
         //    Flutes ALWAYS run vertically along Y in 2D -> U = (p.x - global_min_x) / flute_wave_span_mm!
         let m = face.polygon.len();
         for i in 0..m {
@@ -1330,6 +1333,17 @@ pub fn build_folded_mesh_with_options(
             let b = face.polygon[(i + 1) % m];
             let seg_len = a.dist(b);
             if seg_len < 1e-4 {
+                continue;
+            }
+            let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            let is_hinge_edge = face_hinges.iter().any(|hd| {
+                let dm = ((mid.x - hd.p1.x) * hd.nx + (mid.y - hd.p1.y) * hd.ny).abs();
+                let da = ((a.x - hd.p1.x) * hd.nx + (a.y - hd.p1.y) * hd.ny).abs();
+                let db = ((b.x - hd.p1.x) * hd.nx + (b.y - hd.p1.y) * hd.ny).abs();
+                let along_m = (mid.x - hd.p1.x) * hd.tx + (mid.y - hd.p1.y) * hd.ty;
+                dm <= 0.35 && da <= 0.35 && db <= 0.35 && along_m >= -0.35 && along_m <= hd.len + 0.35
+            });
+            if is_hinge_edge {
                 continue;
             }
             let min_dist_hinge = face_hinges
@@ -1416,6 +1430,203 @@ pub fn build_folded_mesh_with_options(
                     is_edge: true,
                     face_id: face.id,
                 });
+            }
+        }
+    }
+
+    // 4. Seamless continuous curved outer & inner skin bridges across EVERY fold hinge
+    //    so the exterior skin and interior skin are each ONE unbroken, watertight cardboard sheet!
+    let r_hinge = half_t * (1.0 - crush_depth);
+    let hinge_ao = if crush_depth > 0.001 { 1.0 - 0.28 } else { 1.0 };
+    let hinge_inner_col = apply_shade_rgb(inner_col, hinge_ao);
+    let hinge_outer_col = apply_shade_rgb(outer_col, hinge_ao);
+    let rot_around = |v: Vec3, axis: Vec3, ang: f64| -> Vec3 {
+        let (s, c) = ang.sin_cos();
+        v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
+    };
+    let push_oriented_tri = |tris: &mut Vec<Tri3D>,
+                             p0: Vec3,
+                             p1: Vec3,
+                             p2: Vec3,
+                             n0: Vec3,
+                             n1: Vec3,
+                             n2: Vec3,
+                             uv0: [f32; 2],
+                             uv1: [f32; 2],
+                             uv2: [f32; 2],
+                             buv0: [f32; 2],
+                             buv1: [f32; 2],
+                             buv2: [f32; 2],
+                             col: [u8; 3],
+                             ao: f32,
+                             is_exterior: bool,
+                             face_id: usize| {
+        let avg_n = (n0 + n1 + n2).normalized();
+        let geom_n = (p1 - p0).cross(p2 - p0);
+        if geom_n.dot(avg_n) >= 0.0 {
+            tris.push(Tri3D {
+                a: p0,
+                b: p1,
+                c: p2,
+                normal: avg_n,
+                na: n0,
+                nb: n1,
+                nc: n2,
+                color: col,
+                ao_a: ao,
+                ao_b: ao,
+                ao_c: ao,
+                uv_a: uv0,
+                uv_b: uv1,
+                uv_c: uv2,
+                board_uv_a: buv0,
+                board_uv_b: buv1,
+                board_uv_c: buv2,
+                is_base: false,
+                is_exterior,
+                is_edge: false,
+                face_id,
+            });
+        } else {
+            tris.push(Tri3D {
+                a: p0,
+                b: p2,
+                c: p1,
+                normal: avg_n,
+                na: n0,
+                nb: n2,
+                nc: n1,
+                color: col,
+                ao_a: ao,
+                ao_b: ao,
+                ao_c: ao,
+                uv_a: uv0,
+                uv_b: uv2,
+                uv_c: uv1,
+                board_uv_a: buv0,
+                board_uv_b: buv2,
+                board_uv_c: buv1,
+                is_base: false,
+                is_exterior,
+                is_edge: false,
+                face_id,
+            });
+        }
+    };
+
+    for h in &planar.hinges {
+        let (Some(xf_a), Some(xf_b)) = (
+            transforms.get(h.face_a).and_then(|x| *x),
+            transforms.get(h.face_b).and_then(|x| *x),
+        ) else {
+            continue;
+        };
+        let d2 = h.p2 - h.p1;
+        let len_2d = d2.len();
+        if len_2d < 1e-4 {
+            continue;
+        }
+        let u2 = Vec2::new(d2.x / len_2d, d2.y / len_2d);
+        let ax_3d = xf_a.transform_dir(Vec3::new(u2.x, u2.y, 0.0)).normalized();
+        let n_top_a = xf_a.transform_dir(Vec3::new(0.0, 0.0, 1.0)).normalized();
+        let n_top_b = xf_b.transform_dir(Vec3::new(0.0, 0.0, 1.0)).normalized();
+        let signed_ang = n_top_a.cross(n_top_b).dot(ax_3d).atan2(n_top_a.dot(n_top_b).clamp(-1.0, 1.0));
+        if signed_ang.abs() < 1e-4 || r_hinge < 1e-4 {
+            continue;
+        }
+
+        let n_arc = 5usize;
+        let n_len = ((len_2d / 35.0).ceil() as usize).clamp(1, 6);
+        let mut arc_top_n = Vec::with_capacity(n_arc + 1);
+        for k in 0..=n_arc {
+            let frac = (k as f64) / (n_arc as f64);
+            let nk = if k == 0 {
+                n_top_a
+            } else if k == n_arc {
+                n_top_b
+            } else {
+                rot_around(n_top_a, ax_3d, signed_ang * frac).normalized()
+            };
+            arc_top_n.push(nk);
+        }
+
+        for li in 0..n_len {
+            let t0 = (li as f64) / (n_len as f64);
+            let t1 = ((li + 1) as f64) / (n_len as f64);
+            let p0_2d = Vec2::new(h.p1.x + d2.x * t0, h.p1.y + d2.y * t0);
+            let p1_2d = Vec2::new(h.p1.x + d2.x * t1, h.p1.y + d2.y * t1);
+            let c0 = xf_a.transform_point(Vec3::new(p0_2d.x, p0_2d.y, 0.0)) + z_lift;
+            let c1 = xf_a.transform_point(Vec3::new(p1_2d.x, p1_2d.y, 0.0)) + z_lift;
+            let uv0 = compute_uv(p0_2d);
+            let uv1 = compute_uv(p1_2d);
+            let buv0 = [p0_2d.x as f32, p0_2d.y as f32];
+            let buv1 = [p1_2d.x as f32, p1_2d.y as f32];
+
+            for k in 0..n_arc {
+                let nt0 = arc_top_n[k];
+                let nt1 = arc_top_n[k + 1];
+                let nb0 = nt0 * -1.0;
+                let nb1 = nt1 * -1.0;
+
+                // Continuous OUTER (exterior) curved knuckle skin
+                let b00 = c0 + nb0 * r_hinge;
+                let b10 = c1 + nb0 * r_hinge;
+                let b11 = c1 + nb1 * r_hinge;
+                let b01 = c0 + nb1 * r_hinge;
+                expand(b00);
+                expand(b11);
+                push_oriented_tri(
+                    &mut mesh.tris,
+                    b00, b10, b11,
+                    nb0, nb0, nb1,
+                    uv0, uv1, uv1,
+                    buv0, buv1, buv1,
+                    hinge_outer_col,
+                    hinge_ao as f32,
+                    true,
+                    h.face_a,
+                );
+                push_oriented_tri(
+                    &mut mesh.tris,
+                    b00, b11, b01,
+                    nb0, nb1, nb1,
+                    uv0, uv1, uv0,
+                    buv0, buv1, buv0,
+                    hinge_outer_col,
+                    hinge_ao as f32,
+                    true,
+                    h.face_a,
+                );
+
+                // Continuous INNER (interior) curved knuckle skin
+                let i00 = c0 + nt0 * r_hinge;
+                let i10 = c1 + nt0 * r_hinge;
+                let i11 = c1 + nt1 * r_hinge;
+                let i01 = c0 + nt1 * r_hinge;
+                expand(i00);
+                expand(i11);
+                push_oriented_tri(
+                    &mut mesh.tris,
+                    i00, i10, i11,
+                    nt0, nt0, nt1,
+                    [0.0, 0.0], [0.0, 0.0], [0.0, 0.0],
+                    buv0, buv1, buv1,
+                    hinge_inner_col,
+                    hinge_ao as f32,
+                    false,
+                    h.face_a,
+                );
+                push_oriented_tri(
+                    &mut mesh.tris,
+                    i00, i11, i01,
+                    nt0, nt1, nt1,
+                    [0.0, 0.0], [0.0, 0.0], [0.0, 0.0],
+                    buv0, buv1, buv0,
+                    hinge_inner_col,
+                    hinge_ao as f32,
+                    false,
+                    h.face_a,
+                );
             }
         }
     }
