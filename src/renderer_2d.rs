@@ -612,6 +612,7 @@ pub struct ArtworkOverlay {
     pub opacity: f32,
     pub visible: bool,
     pub name: String,
+    pub pixel_rev: u64,
 }
 
 impl ArtworkOverlay {
@@ -758,6 +759,7 @@ impl ArtworkOverlay {
         if modified {
             let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
             self.texture.set(color_img, egui::TextureOptions::LINEAR);
+            self.pixel_rev = self.pixel_rev.wrapping_add(1);
         }
         modified
     }
@@ -772,6 +774,7 @@ impl ArtworkOverlay {
     pub fn upload_pixels(&mut self) {
         let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
         self.texture.set(color_img, egui::TextureOptions::LINEAR);
+        self.pixel_rev = self.pixel_rev.wrapping_add(1);
     }
 
     /// Re-composites all layers in order:

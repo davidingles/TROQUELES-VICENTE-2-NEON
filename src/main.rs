@@ -10,6 +10,7 @@ mod model;
 mod palletize;
 mod parametric;
 mod parts;
+mod photo_3d;
 mod planar;
 mod project;
 mod publish;

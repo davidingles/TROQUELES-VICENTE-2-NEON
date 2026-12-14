@@ -17,6 +17,7 @@ use crate::model::{
 use crate::palletize::{self, PalletKind, PalletSolution, PinnedPallet};
 use crate::parametric::{self, BoxTopology, ParametricSource};
 use crate::parts::{self, AppliedPartOp, PartKind, PartsState};
+use crate::photo_3d::{PhotoArtworkRef, PhotoRenderParams, PhotoRenderer3D};
 use crate::planar::PlanarGraph;
 use crate::project::{self, Project, Workspace};
 use crate::publish::{self, PublishResult};
@@ -849,6 +850,8 @@ pub struct CadApp {
     pub board_thickness_mm: f64,
     pub board_material: BoardMaterial,
     pub wireframe_3d: bool,
+    pub photorealistic_3d: bool,
+    photo_renderer_3d: Option<PhotoRenderer3D>,
     corrugated_edge_single_tex: Option<egui::TextureHandle>,
     corrugated_edge_double_tex: Option<egui::TextureHandle>,
     pub fold_pick_mode: FoldPickMode,
@@ -1095,6 +1098,8 @@ impl Default for CadApp {
             board_thickness_mm: BoardCode::C1.thickness_mm(),
             board_material: BoardMaterial::KraftKraft,
             wireframe_3d: false,
+            photorealistic_3d: false,
+            photo_renderer_3d: None,
             corrugated_edge_single_tex: None,
             corrugated_edge_double_tex: None,
             fold_pick_mode: FoldPickMode::None,
@@ -1270,6 +1275,7 @@ impl CadApp {
         if let Some(rs) = &cc.wgpu_render_state {
             let info = rs.adapter.get_info();
             app.gpu_info = format!("{} ({:?})", info.name, info.backend);
+            app.photo_renderer_3d = Some(PhotoRenderer3D::new(rs.clone()));
         }
         if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
             if path.is_file() {
@@ -9522,6 +9528,7 @@ public class MapiHelper {{\n\
             opacity: s.opacity,
             visible: s.visible,
             name: s.name,
+            pixel_rev: 1,
         });
         self.paint_selection = None;
         self.paint_transform_drag = None;
@@ -10621,6 +10628,101 @@ public class MapiHelper {{\n\
         });
     }
 
+    fn build_photo_artwork_ref(artwork: Option<&ArtworkOverlay>) -> Option<PhotoArtworkRef<'_>> {
+        use std::hash::{Hash, Hasher};
+        let a = artwork?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        a.texture.id().hash(&mut h);
+        a.tex_w.hash(&mut h);
+        a.tex_h.hash(&mut h);
+        a.pixel_rev.hash(&mut h);
+        Some(PhotoArtworkRef {
+            pixels: &a.pixels,
+            width: a.tex_w as u32,
+            height: a.tex_h as u32,
+            multiply: a.multiply,
+            opacity: 1.0,
+            signature: h.finish().max(1),
+        })
+    }
+
+    fn action_export_jpg_3d(&mut self) {
+        self.planar
+            .ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
+        self.ensure_mesh_3d();
+        if self.cached_mesh_3d.tris.is_empty() {
+            self.status = "No hay caras cerradas para renderizar el 3D en JPG.".into();
+            return;
+        }
+        if !self.cam_3d.auto_fitted {
+            self.cam_3d.fit(&self.cached_mesh_3d);
+        }
+        let default_name = self
+            .last_project_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| format!("{s}_render3d.jpg"))
+            .unwrap_or_else(|| "troquel_3d_render.jpg".into());
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Guardar render fotorrealista 3D (.jpg)")
+            .set_file_name(&default_name)
+            .add_filter("Imagen JPEG", &["jpg", "jpeg"])
+            .save_file()
+        else {
+            return;
+        };
+
+        // Match the exact aspect ratio of the current 3D viewport at crisp high resolution (up to 2400px)
+        let aspect = self
+            .cam_3d
+            .last_viewport_rect
+            .map(|r| (r.width() / r.height().max(1.0)).clamp(0.45, 2.5))
+            .unwrap_or(16.0 / 10.0) as f64;
+        let (export_w, export_h) = if aspect >= 1.0 {
+            (2400u32, ((2400.0 / aspect).round() as u32).clamp(960, 2400))
+        } else {
+            (((2400.0 * aspect).round() as u32).clamp(960, 2400), 2400u32)
+        };
+
+        let Some(renderer) = self.photo_renderer_3d.as_mut() else {
+            self.status = "Renderizador GPU WGPU no disponible para exportar JPG.".into();
+            return;
+        };
+        let art_ref = Self::build_photo_artwork_ref(self.artwork.as_ref());
+        let params = PhotoRenderParams {
+            cam: &self.cam_3d,
+            mesh: &self.cached_mesh_3d,
+            mesh_key: self.mesh_3d_key,
+            material: self.board_material,
+            thickness_mm: self.board_thickness_mm,
+            light_studio: self.light_canvas,
+            artwork: art_ref,
+            hovered_face_id: None,
+            active_face_id: None,
+            is_export: true,
+        };
+        match renderer.render_jpeg_bytes(&params, export_w, export_h, 95) {
+            Ok((bytes, w, h)) => match std::fs::write(&path, &bytes) {
+                Ok(_) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("troquel_3d_render.jpg");
+                    let cur_f = ((self.fold_progress * 0.5).clamp(0.0, 1.0)
+                        * (self.fold_total_frames.clamp(20, 600) as f64))
+                        .round() as u32;
+                    self.status = format!(
+                        "Render 3D JPG guardado: '{name}' ({w}×{h} px · F{cur_f} · {:.0} KB · sin rejilla ni hendidos).",
+                        bytes.len() as f64 / 1024.0
+                    );
+                }
+                Err(e) => self.status = format!("Error guardando render JPG: {e}"),
+            },
+            Err(e) => self.status = format!("Error renderizando JPG 3D: {e}"),
+        }
+    }
+
     fn action_export_obj(&mut self) {
         self.planar.ensure_updated_with_auto_base(&self.doc, self.preferred_base_pt, true);
         self.ensure_mesh_3d();
@@ -10768,6 +10870,7 @@ public class MapiHelper {{\n\
                 opacity: 0.85,
                 visible: true,
                 name: name.clone(),
+                pixel_rev: 1,
             });
         } else if let Some(art) = &mut self.artwork {
             art.photo = Some(new_photo);
@@ -10828,6 +10931,7 @@ public class MapiHelper {{\n\
             opacity: 0.92,
             visible: true,
             name: "Textura nueva".to_string(),
+            pixel_rev: 1,
         });
         self.paint_selection = None;
         self.paint_transform_drag = None;
@@ -13253,7 +13357,7 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if is_open || hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if is_open || hovered { green_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_floppy_icon(p, rect.shrink(3.0), green_ico);
-                        let resp = resp.on_hover_text("Guardar proyecto (Ctrl+S) / Exportar a SVG, DXF, PDF, GLB, OBJ o Blender");
+                        let resp = resp.on_hover_text("Guardar proyecto (Ctrl+S) / Exportar a SVG, DXF, PDF, GLB, OBJ, Blender o Render 3D JPG");
                         if resp.clicked() {
                             ui.data_mut(|d| d.insert_temp(save_idx_id, 0usize));
                             ui.memory_mut(|m| m.toggle_popup(save_popup_id));
@@ -13265,7 +13369,7 @@ impl eframe::App for CadApp {
                             &resp,
                             egui::PopupCloseBehavior::CloseOnClickOutside,
                             |ui| {
-                                let save_items: [(&str, &str, &str, Color32); 9] = [
+                                let save_items: [(&str, &str, &str, Color32); 10] = [
                                     (
                                         "TV2",
                                         "Guardar proyecto…  Ctrl+S",
@@ -13307,6 +13411,12 @@ impl eframe::App for CadApp {
                                         "Guardar Blender (.blend)",
                                         "Malla animada, texturas, cámara y luces",
                                         Color32::from_rgb(0xea, 0x58, 0x0c),
+                                    ),
+                                    (
+                                        "JPG",
+                                        "Guardar 3D (.jpg)",
+                                        "Render fotorrealista de la vista y fotograma actual",
+                                        Color32::from_rgb(0xea, 0xb3, 0x08),
                                     ),
                                     (
                                         "WEB",
@@ -13389,7 +13499,7 @@ impl eframe::App for CadApp {
                                         };
 
                                         for (idx, (badge, title, subtitle, accent)) in save_items.iter().enumerate() {
-                                            if idx == 1 || idx == 4 || idx == 8 {
+                                            if idx == 1 || idx == 4 || idx == 9 {
                                                 ui.separator();
                                             }
                                             let is_sel = idx == sel_idx;
@@ -13484,8 +13594,9 @@ impl eframe::App for CadApp {
                             Some(4) => self.action_export_glb(),
                             Some(5) => self.action_export_obj(),
                             Some(6) => self.action_export_blend(),
-                            Some(7) => self.open_publish_modal(),
-                            Some(8) => self.action_load_artwork(ctx),
+                            Some(7) => self.action_export_jpg_3d(),
+                            Some(8) => self.open_publish_modal(),
+                            Some(9) => self.action_load_artwork(ctx),
                             _ => {}
                         }
                     }
@@ -16898,6 +17009,16 @@ impl eframe::App for CadApp {
         let prev_fold_animating = self.fold_animating;
 
         if self.view_mode == ViewMode::Split {
+            let photo_art = Self::build_photo_artwork_ref(self.artwork.as_ref());
+            let photo_ctx = self.photo_renderer_3d.as_mut().map(|renderer| {
+                viewport_3d::PhotoViewportContext {
+                    renderer,
+                    mesh_key: self.mesh_3d_key,
+                    material: self.board_material,
+                    thickness_mm: self.board_thickness_mm,
+                    artwork: photo_art,
+                }
+            });
             egui::SidePanel::right("cad_3d_split_panel")
                 .resizable(true)
                 .default_width((ctx.available_rect().width() * 0.5).clamp(260.0, 540.0))
@@ -16926,6 +17047,8 @@ impl eframe::App for CadApp {
                         picking_fold_axis_3d,
                         self.light_canvas,
                         self.wireframe_3d,
+                        &mut self.photorealistic_3d,
+                        photo_ctx,
                         exterior_tex_3d,
                         corrugated_edge_tex_3d,
                         pick_banner_3d,
@@ -16936,6 +17059,13 @@ impl eframe::App for CadApp {
                     }
                     vp3d_res_split = res;
                 });
+        }
+        if vp3d_res_split.photorealistic_toggled {
+            self.status = if self.photorealistic_3d {
+                "Foto-realismo 3D activado (estudio PBR, sombras suaves y texturas de cartón reales).".into()
+            } else {
+                "Foto-realismo 3D desactivado (vista CAD estándar).".into()
+            };
         }
         let split_changed = self.apply_viewport_3d_result(vp3d_res_split);
         if split_changed
@@ -16955,6 +17085,16 @@ impl eframe::App for CadApp {
                 if self.view_mode == ViewMode::Mode3D {
                     let prev_fp = self.fold_progress;
                     let prev_fa = self.fold_animating;
+                    let photo_art = Self::build_photo_artwork_ref(self.artwork.as_ref());
+                    let photo_ctx = self.photo_renderer_3d.as_mut().map(|renderer| {
+                        viewport_3d::PhotoViewportContext {
+                            renderer,
+                            mesh_key: self.mesh_3d_key,
+                            material: self.board_material,
+                            thickness_mm: self.board_thickness_mm,
+                            artwork: photo_art,
+                        }
+                    });
                     let res = viewport_3d::show_3d_viewport(
                         ui,
                         &mut self.cam_3d,
@@ -16972,6 +17112,8 @@ impl eframe::App for CadApp {
                         picking_fold_axis_3d,
                         self.light_canvas,
                         self.wireframe_3d,
+                        &mut self.photorealistic_3d,
+                        photo_ctx,
                         exterior_tex_3d,
                         corrugated_edge_tex_3d,
                         pick_banner_3d,
@@ -16979,6 +17121,13 @@ impl eframe::App for CadApp {
                     );
                     if res.hovered_canvas {
                         self.mouse_over_3d = true;
+                    }
+                    if res.photorealistic_toggled {
+                        self.status = if self.photorealistic_3d {
+                            "Foto-realismo 3D activado (estudio PBR, sombras suaves y texturas de cartón reales).".into()
+                        } else {
+                            "Foto-realismo 3D desactivado (vista CAD estándar).".into()
+                        };
                     }
                     let full_changed = self.apply_viewport_3d_result(res);
                     if full_changed

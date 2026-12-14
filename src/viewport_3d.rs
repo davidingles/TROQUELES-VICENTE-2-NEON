@@ -1,6 +1,16 @@
 use egui::{Align2, Color32, CursorIcon, FontId, Mesh, Painter, Pos2, Rect, RichText, Stroke, Ui};
 
-use crate::fold_3d::{FoldKeyframe, FoldedMesh3D, Hinge3D, Vec3};
+use crate::fold_3d::{BoardMaterial, FoldKeyframe, FoldedMesh3D, Hinge3D, Vec3};
+use crate::photo_3d::{PhotoArtworkRef, PhotoRenderParams, PhotoRenderer3D};
+
+/// GPU context required for live photorealistic 3D rendering inside the viewport.
+pub struct PhotoViewportContext<'a> {
+    pub renderer: &'a mut PhotoRenderer3D,
+    pub mesh_key: u64,
+    pub material: BoardMaterial,
+    pub thickness_mm: f64,
+    pub artwork: Option<PhotoArtworkRef<'a>>,
+}
 
 /// Snapshot of an individual fold track for the 3D viewport's active fold strip & keyframe Dope Sheet.
 #[derive(Debug, Clone)]
@@ -33,6 +43,7 @@ pub struct Viewport3DResult {
     pub move_keyframe_time: Option<(usize, usize, f64)>,
     pub shift_track_time: Option<(usize, f64)>,
     pub master_timeline_interacted: bool,
+    pub photorealistic_toggled: bool,
 }
 
 /// Active interactive drag state for the Blender-style 3D Hinge-Axis Rotation Gizmo.
@@ -173,7 +184,7 @@ impl Camera3D {
         self.auto_fitted = true;
     }
 
-    fn basis(&self) -> (Vec3, Vec3, Vec3, Vec3) {
+    pub(crate) fn basis(&self) -> (Vec3, Vec3, Vec3, Vec3) {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         // Eye position around target (+Z is up)
@@ -186,7 +197,7 @@ impl Camera3D {
         (eye, right, up, forward)
     }
 
-    fn focal_px(rect: Rect) -> f64 {
+    pub(crate) fn focal_px(rect: Rect) -> f64 {
         (rect.height().min(rect.width()) as f64) * 1.15
     }
 
@@ -820,15 +831,16 @@ fn draw_hinge_rotation_gizmo(
     );
 }
 
-/// Interactive top-right 3D Axis Gizmo (like Blender) + Orthographic/Perspective & Isometric buttons.
-/// Returns `true` if the pointer is interacting with the gizmo overlay (to block canvas orbit/pick).
+/// Interactive top-right 3D Axis Gizmo (like Blender) + Orthographic/Perspective, Isometric & Foto-realismo buttons.
+/// Returns `(pointer_in_gizmo, photorealistic_toggled)`.
 fn draw_3d_axis_gizmo(
     ui: &mut Ui,
     painter: &Painter,
     rect: Rect,
     cam: &mut Camera3D,
     light_canvas: bool,
-) -> bool {
+    photorealistic: &mut bool,
+) -> (bool, bool) {
     let radius = 32.0_f32;
     let center = Pos2::new(rect.max.x - radius - 14.0, rect.min.y + radius + 14.0);
     let gizmo_circle_rect = Rect::from_center_size(center, egui::vec2(radius * 2.0 + 4.0, radius * 2.0 + 4.0));
@@ -837,7 +849,13 @@ fn draw_3d_axis_gizmo(
     let btn_h = 22.0_f32;
     let proj_rect = Rect::from_min_size(Pos2::new(center.x - btn_w - 2.0, btn_y), egui::vec2(btn_w, btn_h));
     let iso_rect = Rect::from_min_size(Pos2::new(center.x + 2.0, btn_y), egui::vec2(btn_w, btn_h));
-    let full_gizmo_rect = gizmo_circle_rect.union(proj_rect).union(iso_rect);
+    let photo_w = 114.0_f32;
+    let photo_h = 26.0_f32;
+    let photo_rect = Rect::from_min_size(
+        Pos2::new((rect.max.x - photo_w - 10.0).max(rect.min.x + 8.0), btn_y + btn_h + 6.0),
+        egui::vec2(photo_w, photo_h),
+    );
+    let full_gizmo_rect = gizmo_circle_rect.union(proj_rect).union(iso_rect).union(photo_rect);
 
     let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
     let pointer_in_gizmo = hover_pos.map_or(false, |p| full_gizmo_rect.contains(p));
@@ -1031,10 +1049,73 @@ fn draw_3d_axis_gizmo(
         ui.ctx().request_repaint();
     }
 
+    // "Foto-realismo" studio PBR toggle button directly on the 3D canvas
+    let mut photo_toggled = false;
+    let photo_hov = hover_pos.map_or(false, |p| photo_rect.contains(p));
+    let photo_active = *photorealistic;
+    let photo_bg = if photo_active {
+        if photo_hov {
+            Color32::from_rgb(0x0f, 0x76, 0x6e)
+        } else {
+            Color32::from_rgb(0x0d, 0x94, 0x88)
+        }
+    } else if photo_hov {
+        Color32::from_rgb(0x33, 0x41, 0x55)
+    } else {
+        disc_bg
+    };
+    let photo_border = if photo_active {
+        Color32::from_rgb(0x5e, 0xea, 0xd4)
+    } else if photo_hov {
+        Color32::from_rgb(0xfb, 0xbf, 0x24)
+    } else {
+        disc_border
+    };
+    let photo_fg = if photo_active || photo_hov || !light_canvas {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0x0f, 0x17, 0x2a)
+    };
+    painter.rect_filled(photo_rect, 6.0, photo_bg);
+    painter.rect_stroke(
+        photo_rect,
+        6.0,
+        Stroke::new(if photo_active { 1.4_f32 } else { 1.0_f32 }, photo_border),
+        egui::StrokeKind::Inside,
+    );
+    // Crisp vector camera icon inside the Foto-realismo button
+    let ico_cx = photo_rect.min.x + 14.0;
+    let ico_cy = photo_rect.center().y + 0.5;
+    let body_rect = Rect::from_center_size(Pos2::new(ico_cx, ico_cy + 1.0), egui::vec2(12.0, 8.5));
+    let top_rect = Rect::from_center_size(Pos2::new(ico_cx, ico_cy - 4.0), egui::vec2(5.2, 2.6));
+    let ico_col = if photo_active {
+        Color32::from_rgb(0xfe, 0xf0, 0x8a)
+    } else {
+        photo_fg
+    };
+    painter.rect_filled(top_rect, 1.0, ico_col);
+    painter.rect_stroke(body_rect, 1.8, Stroke::new(1.25_f32, ico_col), egui::StrokeKind::Inside);
+    painter.circle_stroke(Pos2::new(ico_cx, ico_cy + 1.0), 2.4, Stroke::new(1.15_f32, ico_col));
+    if photo_active {
+        painter.circle_filled(Pos2::new(ico_cx + 3.8, ico_cy - 1.5), 1.1, Color32::from_rgb(0xfe, 0xf0, 0x8a));
+    }
+    painter.text(
+        Pos2::new(photo_rect.min.x + 25.0, photo_rect.center().y),
+        Align2::LEFT_CENTER,
+        "Foto-realismo",
+        FontId::proportional(11.5),
+        photo_fg,
+    );
+    if primary_clicked && photo_hov {
+        *photorealistic = !*photorealistic;
+        photo_toggled = true;
+        ui.ctx().request_repaint();
+    }
+
     if pointer_in_gizmo {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    pointer_in_gizmo
+    (pointer_in_gizmo, photo_toggled)
 }
 
 fn shade_color(base: [u8; 3], normal: Vec3, view_dir: Vec3) -> Color32 {
@@ -1143,6 +1224,8 @@ pub fn show_3d_viewport(
     picking_fold_axis: bool,
     light_canvas: bool,
     wireframe: bool,
+    photorealistic: &mut bool,
+    mut photo_ctx: Option<PhotoViewportContext<'_>>,
     exterior_texture: Option<(egui::TextureId, bool)>,
     corrugated_edge_tex: Option<egui::TextureId>,
     pick_banner: Option<&str>,
@@ -1178,10 +1261,10 @@ pub fn show_3d_viewport(
     let hover_pos_now = ui.ctx().input(|i| i.pointer.hover_pos());
     result.hovered_canvas = response.hovered() || hover_pos_now.map_or(false, |p| rect.contains(p));
 
-    // Guard top-right XYZ orientation gizmo
+    // Guard top-right XYZ orientation gizmo + Persp/Iso + Foto-realismo button
     let gizmo_guard_rect = Rect::from_min_max(
-        Pos2::new(rect.max.x - 102.0, rect.min.y + 4.0),
-        Pos2::new(rect.max.x - 4.0, rect.min.y + 118.0),
+        Pos2::new(rect.max.x - 128.0, rect.min.y + 4.0),
+        Pos2::new(rect.max.x - 4.0, rect.min.y + 144.0),
     );
     let over_corner_gizmo = hover_pos_now.map_or(false, |p| gizmo_guard_rect.contains(p));
 
@@ -1297,40 +1380,43 @@ pub fn show_3d_viewport(
     }
 
     let (eye, right, up, forward) = cam.basis();
+    let use_photo_gpu = *photorealistic && !wireframe && photo_ctx.is_some();
 
-    // 1. Perspective Floor Grid at Z = 0.0
-    draw_floor_grid(
-        &painter,
-        rect,
-        cam,
-        eye,
-        right,
-        up,
-        forward,
-        mesh_3d.center,
-        mesh_3d.radius.max(120.0) * 1.6,
-        light_canvas,
-    );
-
-    // Subtle floor footprint highlight for the face resting on Z = 0.0
-    if mesh_3d.support_footprint.len() >= 3 {
-        let fp_stroke = Stroke::new(
-            1.6_f32,
-            if light_canvas {
-                Color32::from_rgba_unmultiplied(79, 70, 229, 130)
-            } else {
-                Color32::from_rgba_unmultiplied(129, 140, 248, 125)
-            },
+    // 1. Perspective Floor Grid at Z = 0.0 (hidden in photorealistic studio mode!)
+    if !use_photo_gpu {
+        draw_floor_grid(
+            &painter,
+            rect,
+            cam,
+            eye,
+            right,
+            up,
+            forward,
+            mesh_3d.center,
+            mesh_3d.radius.max(120.0) * 1.6,
+            light_canvas,
         );
-        let n = mesh_3d.support_footprint.len();
-        for i in 0..n {
-            let a = mesh_3d.support_footprint[i];
-            let b = mesh_3d.support_footprint[(i + 1) % n];
-            if let (Some((pa, _)), Some((pb, _))) = (
-                cam.project(a, rect, eye, right, up, forward),
-                cam.project(b, rect, eye, right, up, forward),
-            ) {
-                painter.line_segment([pa, pb], fp_stroke);
+
+        // Subtle floor footprint highlight for the face resting on Z = 0.0
+        if mesh_3d.support_footprint.len() >= 3 {
+            let fp_stroke = Stroke::new(
+                1.6_f32,
+                if light_canvas {
+                    Color32::from_rgba_unmultiplied(79, 70, 229, 130)
+                } else {
+                    Color32::from_rgba_unmultiplied(129, 140, 248, 125)
+                },
+            );
+            let n = mesh_3d.support_footprint.len();
+            for i in 0..n {
+                let a = mesh_3d.support_footprint[i];
+                let b = mesh_3d.support_footprint[(i + 1) % n];
+                if let (Some((pa, _)), Some((pb, _))) = (
+                    cam.project(a, rect, eye, right, up, forward),
+                    cam.project(b, rect, eye, right, up, forward),
+                ) {
+                    painter.line_segment([pa, pb], fp_stroke);
+                }
             }
         }
     }
@@ -1338,6 +1424,38 @@ pub fn show_3d_viewport(
     let mut hovered_hinge_preview: Option<usize> = None;
 
     if mesh_3d.tris.is_empty() {
+        if let Some(pctx) = photo_ctx.as_mut().filter(|_| use_photo_gpu) {
+            let ppp = ui.ctx().pixels_per_point().max(1.0);
+            let w_px = (rect.width() * ppp).round().max(32.0) as u32;
+            let h_px = (rect.height() * ppp).round().max(32.0) as u32;
+            let params = PhotoRenderParams {
+                cam,
+                mesh: mesh_3d,
+                mesh_key: pctx.mesh_key,
+                material: pctx.material,
+                thickness_mm: pctx.thickness_mm,
+                light_studio: light_canvas,
+                artwork: pctx.artwork.as_ref().map(|a| PhotoArtworkRef {
+                    pixels: a.pixels,
+                    width: a.width,
+                    height: a.height,
+                    multiply: a.multiply,
+                    opacity: a.opacity,
+                    signature: a.signature,
+                }),
+                hovered_face_id: None,
+                active_face_id: None,
+                is_export: false,
+            };
+            if let Some(tex_id) = pctx.renderer.render_live(&params, w_px, h_px) {
+                painter.image(
+                    tex_id,
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -1345,6 +1463,173 @@ pub fn show_3d_viewport(
             FontId::proportional(14.0),
             Color32::from_rgb(0x94, 0xa3, 0xb8),
         );
+    } else if use_photo_gpu {
+        // Exact 3D Möller-Trumbore ray-triangle picking + hinge picking for interactive editing in Foto-realismo mode
+        let pick_hinge_at = |sp: Pos2| -> Option<usize> {
+            let mut best: Option<(usize, f32, f64)> = None;
+            for (hi, h) in mesh_3d.hinges_3d.iter().enumerate() {
+                let (Some((pa, za)), Some((pb, zb))) = (
+                    cam.project(h.p1_3d, rect, eye, right, up, forward),
+                    cam.project(h.p2_3d, rect, eye, right, up, forward),
+                ) else {
+                    continue;
+                };
+                let d_px = dist_pt_to_seg_2d(sp, pa, pb);
+                if d_px <= 11.5 {
+                    let d = pb - pa;
+                    let u = ((sp - pa).dot(d) / d.length_sq().max(1e-8)).clamp(0.0, 1.0) as f64;
+                    let z = if d.length_sq() < 1e-8 { za.min(zb) }
+                        else if cam.orthographic { za + u * (zb - za) }
+                        else { 1.0 / ((1.0 - u) / za + u / zb) };
+                    if best.is_none_or(|(_, prev_d, prev_z)| {
+                        z < prev_z - 1e-6 || ((z - prev_z).abs() <= 1e-6 && d_px < prev_d)
+                    }) {
+                        best = Some((hi, d_px, z));
+                    }
+                }
+            }
+            best.map(|(hi, _, _)| hi)
+        };
+
+        let pick_face_ray = |sp: Pos2| -> Option<usize> {
+            let (ro, rd) = cam.screen_ray(sp, rect, eye, right, up, forward);
+            let mut best_t = f64::INFINITY;
+            let mut best_fid: Option<usize> = None;
+            for tri in &mesh_3d.tris {
+                let e1 = tri.b - tri.a;
+                let e2 = tri.c - tri.a;
+                let h = rd.cross(e2);
+                let a = e1.dot(h);
+                if a.abs() < 1e-9 {
+                    continue;
+                }
+                let f = 1.0 / a;
+                let s = ro - tri.a;
+                let u = f * s.dot(h);
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let v = f * rd.dot(q);
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = f * e2.dot(q);
+                if t > 0.5 && t < best_t {
+                    best_t = t;
+                    best_fid = Some(tri.face_id);
+                }
+            }
+            best_fid
+        };
+
+        let can_pick_existing = show_fold_gizmo && has_steps && !*fold_animating;
+        let mut hovered_face_id: Option<usize> = None;
+        if (picking_any || can_pick_existing) && !block_canvas_nav {
+            let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+            if let Some(mp) = hover_pos {
+                if picking_fold_axis {
+                    if let Some(hi) = pick_hinge_at(mp) {
+                        hovered_hinge_preview = Some(hi);
+                        hovered_face_id = Some(mesh_3d.hinges_3d[hi].child_face_id);
+                    }
+                }
+                if hovered_face_id.is_none() {
+                    if let Some(fid) = pick_face_ray(mp) {
+                        if picking_any {
+                            hovered_face_id = Some(fid);
+                            if picking_fold_axis {
+                                hovered_hinge_preview = mesh_3d
+                                    .hinges_3d
+                                    .iter()
+                                    .position(|h| h.child_face_id == fid);
+                            }
+                        } else if can_pick_existing
+                            && fold_steps.iter().any(|st| st.child_face_id == Some(fid))
+                        {
+                            hovered_face_id = Some(fid);
+                            hovered_hinge_preview = mesh_3d
+                                .hinges_3d
+                                .iter()
+                                .position(|h| h.child_face_id == fid);
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                    }
+                }
+            }
+
+            if response.clicked_by(egui::PointerButton::Primary) {
+                let click_pos = ui
+                    .ctx()
+                    .input(|i| i.pointer.interact_pos())
+                    .or(hover_pos)
+                    .filter(|p| rect.contains(*p));
+                if let Some(cp) = click_pos {
+                    let mut handled = false;
+                    if picking_fold_axis {
+                        if let Some(hi) = pick_hinge_at(cp) {
+                            result.picked_hinge_idx = Some(hi);
+                            result.picked_face_id = Some(mesh_3d.hinges_3d[hi].child_face_id);
+                            handled = true;
+                        }
+                    }
+                    if !handled {
+                        if let Some(fid) = pick_face_ray(cp) {
+                            if picking_any {
+                                result.picked_face_id = Some(fid);
+                                if picking_fold_axis {
+                                    result.picked_hinge_idx = mesh_3d
+                                        .hinges_3d
+                                        .iter()
+                                        .position(|h| h.child_face_id == fid);
+                                }
+                            } else if can_pick_existing {
+                                if let Some(step_i) = fold_steps
+                                    .iter()
+                                    .position(|st| st.child_face_id == Some(fid))
+                                {
+                                    result.select_step = Some(step_i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let active_child_fid = active_hinge.map(|h| h.child_face_id);
+        if let Some(pctx) = photo_ctx.as_mut() {
+            let ppp = ui.ctx().pixels_per_point().max(1.0);
+            let w_px = (rect.width() * ppp).round().max(32.0) as u32;
+            let h_px = (rect.height() * ppp).round().max(32.0) as u32;
+            let params = PhotoRenderParams {
+                cam,
+                mesh: mesh_3d,
+                mesh_key: pctx.mesh_key,
+                material: pctx.material,
+                thickness_mm: pctx.thickness_mm,
+                light_studio: light_canvas,
+                artwork: pctx.artwork.as_ref().map(|a| PhotoArtworkRef {
+                    pixels: a.pixels,
+                    width: a.width,
+                    height: a.height,
+                    multiply: a.multiply,
+                    opacity: a.opacity,
+                    signature: a.signature,
+                }),
+                hovered_face_id,
+                active_face_id: active_child_fid,
+                is_export: false,
+            };
+            if let Some(tex_id) = pctx.renderer.render_live(&params, w_px, h_px) {
+                painter.image(
+                    tex_id,
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
     } else {
         // 2. Project & Depth-sort triangles back-to-front (Painter's algorithm on GPU Mesh)
         struct ProjectedTri {
@@ -1701,16 +1986,23 @@ pub fn show_3d_viewport(
         }
     }
 
-    // 4. Clean 3D HUD overlay + interactive top-right 3D Axis Gizmo
-    let _ = draw_3d_axis_gizmo(ui, &painter, rect, cam, light_canvas);
+    // 4. Clean 3D HUD overlay + interactive top-right 3D Axis Gizmo & Foto-realismo toggle
+    let (_, photo_toggled) = draw_3d_axis_gizmo(ui, &painter, rect, cam, light_canvas, photorealistic);
+    result.photorealistic_toggled = photo_toggled;
 
-    let hud_clip = Rect::from_min_max(rect.min, Pos2::new((rect.max.x - 104.0).max(rect.min.x + 80.0), rect.max.y));
+    let hud_clip = Rect::from_min_max(rect.min, Pos2::new((rect.max.x - 130.0).max(rect.min.x + 80.0), rect.max.y));
     let hud_painter = painter.with_clip_rect(hud_clip);
     let badge_pos = Pos2::new(rect.min.x + 12.0, rect.min.y + 10.0);
+    let mode_tag = if wireframe {
+        " (WIRE)"
+    } else if *photorealistic {
+        " (FOTO-REALISMO)"
+    } else {
+        ""
+    };
     let hud_text = if has_steps {
         format!(
-            "VISTA 3D{} · Fotograma {}/{} ({:.0}%) · {} doblez(ces)",
-            if wireframe { " (WIRE)" } else { "" },
+            "VISTA 3D{mode_tag} · Fotograma {}/{} ({:.0}%) · {} doblez(ces)",
             cur_frame_u32,
             *total_frames,
             cur_t_norm * 100.0,
@@ -1718,8 +2010,7 @@ pub fn show_3d_viewport(
         )
     } else {
         format!(
-            "VISTA 3D{} · {:.0}° ({:.0}%) · {} caras",
-            if wireframe { " (WIRE)" } else { "" },
+            "VISTA 3D{mode_tag} · {:.0}° ({:.0}%) · {} caras",
             *fold_progress * 90.0,
             (*fold_progress * 50.0).clamp(0.0, 100.0),
             mesh_3d.folded_count
@@ -1770,7 +2061,11 @@ pub fn show_3d_viewport(
             "Arrastrar izq: Orbitar · Der/Central: Pan · Rueda: Zoom · Doble clic: Centrar"
         },
         FontId::proportional(12.5),
-        Color32::from_rgba_unmultiplied(0xcb, 0xd5, 0xe1, 232),
+        if light_canvas {
+            Color32::from_rgba_unmultiplied(0x33, 0x41, 0x55, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(0xcb, 0xd5, 0xe1, 232)
+        },
     );
 
     // ========================================================================
@@ -2771,9 +3066,10 @@ mod tests {
         let mut total = 100;
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                let mut photo_on = false;
                 result = show_3d_viewport(ui, cam, &FoldedMesh3D::default(), progress,
                     &mut false, &mut 1.0, &mut false, &mut total, 2.0, &steps,
-                    Some(0), &[], true, false, false, false, None, None, None, None);
+                    Some(0), &[], true, false, false, false, &mut photo_on, None, None, None, None, None);
             });
         });
         (result, out)
@@ -2833,10 +3129,19 @@ mod tests {
             b: Vec3::new(200.0, -200.0, 10.0),
             c: Vec3::new(200.0, 200.0, 10.0),
             normal: Vec3::new(0.0, 0.0, 1.0),
+            na: Vec3::new(0.0, 0.0, 1.0),
+            nb: Vec3::new(0.0, 0.0, 1.0),
+            nc: Vec3::new(0.0, 0.0, 1.0),
             color: [200, 160, 120],
+            ao_a: 1.0,
+            ao_b: 1.0,
+            ao_c: 1.0,
             uv_a: [0.0, 0.0],
             uv_b: [1.0, 0.0],
             uv_c: [1.0, 1.0],
+            board_uv_a: [-200.0, -200.0],
+            board_uv_b: [200.0, -200.0],
+            board_uv_c: [200.0, 200.0],
             is_base: true,
             is_exterior: false,
             is_edge: false,
@@ -2847,10 +3152,19 @@ mod tests {
             b: Vec3::new(200.0, 200.0, 10.0),
             c: Vec3::new(-200.0, 200.0, 10.0),
             normal: Vec3::new(0.0, 0.0, 1.0),
+            na: Vec3::new(0.0, 0.0, 1.0),
+            nb: Vec3::new(0.0, 0.0, 1.0),
+            nc: Vec3::new(0.0, 0.0, 1.0),
             color: [200, 160, 120],
+            ao_a: 1.0,
+            ao_b: 1.0,
+            ao_c: 1.0,
             uv_a: [0.0, 0.0],
             uv_b: [1.0, 1.0],
             uv_c: [0.0, 1.0],
+            board_uv_a: [-200.0, -200.0],
+            board_uv_b: [200.0, 200.0],
+            board_uv_c: [-200.0, 200.0],
             is_base: true,
             is_exterior: false,
             is_edge: false,

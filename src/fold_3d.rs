@@ -9,6 +9,10 @@ use crate::planar::PlanarGraph;
 
 pub const CORRUGADO_SINGLE_BYTES: &[u8] = include_bytes!("../assets/corrugado.png");
 pub const CORRUGADO_DOUBLE_BYTES: &[u8] = include_bytes!("../assets/boardedge_double.jpg");
+pub const BOARD_BROWN_BYTES: &[u8] = include_bytes!("../assets/textures/boardbrown.jpg");
+pub const BOARD_TAN_BYTES: &[u8] = include_bytes!("../assets/textures/boardtan.jpg");
+pub const BOARD_WHITE_BYTES: &[u8] = include_bytes!("../assets/textures/whiteboard3.jpg");
+pub const BOARD_EDGE_PHOTO_BYTES: &[u8] = include_bytes!("../assets/textures/boardedge3.jpg");
 
 /// 3D vector in millimeters (f64 precision). +X right, +Y back/up in 2D plan, +Z up off table.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -289,10 +293,19 @@ pub struct Tri3D {
     pub b: Vec3,
     pub c: Vec3,
     pub normal: Vec3,
+    pub na: Vec3,
+    pub nb: Vec3,
+    pub nc: Vec3,
     pub color: [u8; 3],
+    pub ao_a: f32,
+    pub ao_b: f32,
+    pub ao_c: f32,
     pub uv_a: [f32; 2],
     pub uv_b: [f32; 2],
     pub uv_c: [f32; 2],
+    pub board_uv_a: [f32; 2],
+    pub board_uv_b: [f32; 2],
+    pub board_uv_c: [f32; 2],
     pub is_base: bool,
     pub is_exterior: bool,
     pub is_edge: bool,
@@ -807,6 +820,7 @@ pub struct FoldedMesh3D {
     pub root_face_id: Option<usize>,
     pub center: Vec3,
     pub radius: f64,
+    pub min_z: f64,
     pub face_count: usize,
     pub folded_count: usize,
 }
@@ -1223,7 +1237,7 @@ pub fn build_folded_mesh_with_options(
         }
 
         // Helper to evaluate a 2D point on this face with symmetrical crease crushing on BOTH sides
-        let mut eval_pt = |p: Vec2| -> (Vec3, Vec3, Vec3, Vec3, [f32; 2], f64) {
+        let mut eval_pt = |p: Vec2| -> (Vec3, Vec3, Vec3, Vec3, [f32; 2], f64, [f32; 2]) {
             let (scale_z, gx, gy, shade) =
                 evaluate_crease_crush_field(p, &face_hinges, crease_w, crush_depth);
             let z_top = half_t * scale_z;
@@ -1240,7 +1254,7 @@ pub fn build_folded_mesh_with_options(
             let n_top = xf.transform_dir(n_top_local).normalized();
             let n_bot = xf.transform_dir(n_bot_local).normalized();
             let uv = compute_uv(p);
-            (top_w, bot_w, n_top, n_bot, uv, shade)
+            (top_w, bot_w, n_top, n_bot, uv, shade, [p.x as f32, p.y as f32])
         };
 
         // 2. Top (inner) and Bottom (exterior) surfaces with crushed bevels & AO crease shading
@@ -1248,7 +1262,7 @@ pub fn build_folded_mesh_with_options(
             if poly.len() < 3 {
                 continue;
             }
-            let verts: Vec<(Vec3, Vec3, Vec3, Vec3, [f32; 2], f64)> =
+            let verts: Vec<(Vec3, Vec3, Vec3, Vec3, [f32; 2], f64, [f32; 2])> =
                 poly.iter().map(|&p| eval_pt(p)).collect();
             let v0 = verts[0];
             for i in 1..verts.len() - 1 {
@@ -1263,10 +1277,19 @@ pub fn build_folded_mesh_with_options(
                     b: v1.0,
                     c: v2.0,
                     normal: n_t,
+                    na: v0.2,
+                    nb: v1.2,
+                    nc: v2.2,
                     color: apply_shade_rgb(inner_col, tri_shade),
+                    ao_a: v0.5 as f32,
+                    ao_b: v1.5 as f32,
+                    ao_c: v2.5 as f32,
                     uv_a: [0.0, 0.0],
                     uv_b: [0.0, 0.0],
                     uv_c: [0.0, 0.0],
+                    board_uv_a: v0.6,
+                    board_uv_b: v1.6,
+                    board_uv_c: v2.6,
                     is_base,
                     is_exterior: false,
                     is_edge: false,
@@ -1278,10 +1301,19 @@ pub fn build_folded_mesh_with_options(
                     b: v2.1,
                     c: v1.1,
                     normal: n_b,
+                    na: v0.3,
+                    nb: v2.3,
+                    nc: v1.3,
                     color: apply_shade_rgb(outer_col, tri_shade),
+                    ao_a: v0.5 as f32,
+                    ao_b: v2.5 as f32,
+                    ao_c: v1.5 as f32,
                     uv_a: v0.4,
                     uv_b: v2.4,
                     uv_c: v1.4,
+                    board_uv_a: v0.6,
+                    board_uv_b: v2.6,
+                    board_uv_c: v1.6,
                     is_base,
                     is_exterior: true,
                     is_edge: false,
@@ -1319,8 +1351,8 @@ pub fn build_folded_mesh_with_options(
             let edge_n_local = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
             let side_n = xf.transform_dir(edge_n_local).normalized();
 
-            let (t_start, _, _, _, _, _) = eval_pt(a);
-            let (t_end, _, _, _, _, _) = eval_pt(b);
+            let (t_start, _, _, _, _, _, _) = eval_pt(a);
+            let (t_end, _, _, _, _, _, _) = eval_pt(b);
             mesh.outline_edges.push((t_start, t_end, false));
 
             for k in 0..num_sub {
@@ -1328,8 +1360,8 @@ pub fn build_folded_mesh_with_options(
                 let f1 = ((k + 1) as f64) / (num_sub as f64);
                 let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
                 let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
-                let (t0, b0, _, _, _, sh0) = eval_pt(p0);
-                let (t1, b1, _, _, _, sh1) = eval_pt(p1);
+                let (t0, b0, _, _, _, sh0, _) = eval_pt(p0);
+                let (t1, b1, _, _, _, sh1, _) = eval_pt(p1);
                 let e_col = apply_shade_rgb(edge_col, 0.5 * (sh0 + sh1));
 
                 // Global vertical-flute UVs: horizontal edges show waves; vertical (Y) edges hold constant U!
@@ -1343,10 +1375,19 @@ pub fn build_folded_mesh_with_options(
                     b: b0,
                     c: b1,
                     normal: side_n,
+                    na: side_n,
+                    nb: side_n,
+                    nc: side_n,
                     color: e_col,
+                    ao_a: sh0 as f32,
+                    ao_b: sh0 as f32,
+                    ao_c: sh1 as f32,
                     uv_a: [u0, v_top],
                     uv_b: [u0, v_bot],
                     uv_c: [u1, v_bot],
+                    board_uv_a: [u0, v_top],
+                    board_uv_b: [u0, v_bot],
+                    board_uv_c: [u1, v_bot],
                     is_base,
                     is_exterior: false,
                     is_edge: true,
@@ -1357,10 +1398,19 @@ pub fn build_folded_mesh_with_options(
                     b: b1,
                     c: t1,
                     normal: side_n,
+                    na: side_n,
+                    nb: side_n,
+                    nc: side_n,
                     color: e_col,
+                    ao_a: sh0 as f32,
+                    ao_b: sh1 as f32,
+                    ao_c: sh1 as f32,
                     uv_a: [u0, v_top],
                     uv_b: [u1, v_bot],
                     uv_c: [u1, v_top],
+                    board_uv_a: [u0, v_top],
+                    board_uv_b: [u1, v_bot],
+                    board_uv_c: [u1, v_top],
                     is_base,
                     is_exterior: false,
                     is_edge: true,
@@ -1428,6 +1478,7 @@ pub fn build_folded_mesh_with_options(
     if bmin.x.is_finite() {
         mesh.center = (bmin + bmax) * 0.5;
         mesh.radius = ((bmax - bmin).len() * 0.5).max(20.0);
+        mesh.min_z = bmin.z;
     }
     mesh.face_count = n_faces;
     mesh.folded_count = folded_count;
