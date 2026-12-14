@@ -853,7 +853,6 @@ pub struct CadApp {
     pub board_thickness_mm: f64,
     pub board_material: BoardMaterial,
     pub wireframe_3d: bool,
-    pub photorealistic_3d: bool,
     pub studio_3d: viewport_3d::StudioControls3D,
     photo_renderer_3d: Option<PhotoRenderer3D>,
     corrugated_edge_single_tex: Option<egui::TextureHandle>,
@@ -1103,7 +1102,6 @@ impl Default for CadApp {
             board_thickness_mm: BoardCode::C1.thickness_mm(),
             board_material: BoardMaterial::KraftKraft,
             wireframe_3d: false,
-            photorealistic_3d: false,
             studio_3d: viewport_3d::StudioControls3D::default(),
             photo_renderer_3d: None,
             corrugated_edge_single_tex: None,
@@ -17567,7 +17565,6 @@ impl eframe::App for CadApp {
                         numbered_folds_ui_3d,
                         self.light_canvas,
                         self.wireframe_3d,
-                        &mut self.photorealistic_3d,
                         &mut self.studio_3d,
                         photo_ctx,
                         exterior_tex_3d,
@@ -17580,13 +17577,6 @@ impl eframe::App for CadApp {
                     }
                     vp3d_res_split = res;
                 });
-        }
-        if vp3d_res_split.photorealistic_toggled {
-            self.status = if self.photorealistic_3d {
-                "Foto-realismo 3D activado (estudio PBR, sombras suaves y texturas de cartón reales).".into()
-            } else {
-                "Foto-realismo 3D desactivado (vista CAD estándar).".into()
-            };
         }
         if let Some(crop) = vp3d_res_split.jpg_crop_finished {
             self.action_export_jpg_3d(Some(crop));
@@ -17639,7 +17629,6 @@ impl eframe::App for CadApp {
                         numbered_folds_ui_3d,
                         self.light_canvas,
                         self.wireframe_3d,
-                        &mut self.photorealistic_3d,
                         &mut self.studio_3d,
                         photo_ctx,
                         exterior_tex_3d,
@@ -17649,13 +17638,6 @@ impl eframe::App for CadApp {
                     );
                     if res.hovered_canvas {
                         self.mouse_over_3d = true;
-                    }
-                    if res.photorealistic_toggled {
-                        self.status = if self.photorealistic_3d {
-                            "Foto-realismo 3D activado (estudio PBR, sombras suaves y texturas de cartón reales).".into()
-                        } else {
-                            "Foto-realismo 3D desactivado (vista CAD estándar).".into()
-                        };
                     }
                     if let Some(crop) = res.jpg_crop_finished {
                         self.action_export_jpg_3d(Some(crop));

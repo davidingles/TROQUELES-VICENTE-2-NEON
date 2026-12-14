@@ -77,7 +77,6 @@ pub struct Viewport3DResult {
     pub move_keyframe_time: Option<(usize, usize, f64)>,
     pub shift_track_time: Option<(usize, f64)>,
     pub master_timeline_interacted: bool,
-    pub photorealistic_toggled: bool,
     pub crease_changed: bool,
     pub jpg_crop_finished: Option<([f32; 4], [f32; 2])>,
     pub jpg_crop_cancelled: bool,
@@ -875,16 +874,15 @@ fn draw_hinge_rotation_gizmo(
     );
 }
 
-/// Interactive top-right 3D Axis Gizmo (like Blender) + Orthographic/Perspective, Isometric & Foto-realismo buttons.
-/// Returns `(pointer_in_gizmo, photorealistic_toggled)`.
+/// Interactive top-right 3D Axis Gizmo (like Blender) + Orthographic/Perspective & Isometric buttons.
+/// Returns `true` when pointer is inside the gizmo controls.
 fn draw_3d_axis_gizmo(
     ui: &mut Ui,
     painter: &Painter,
     rect: Rect,
     cam: &mut Camera3D,
     light_canvas: bool,
-    photorealistic: &mut bool,
-) -> (bool, bool) {
+) -> bool {
     let radius = 32.0_f32;
     let center = Pos2::new(rect.max.x - radius - 14.0, rect.min.y + radius + 14.0);
     let gizmo_circle_rect = Rect::from_center_size(center, egui::vec2(radius * 2.0 + 4.0, radius * 2.0 + 4.0));
@@ -893,13 +891,7 @@ fn draw_3d_axis_gizmo(
     let btn_h = 22.0_f32;
     let proj_rect = Rect::from_min_size(Pos2::new(center.x - btn_w - 2.0, btn_y), egui::vec2(btn_w, btn_h));
     let iso_rect = Rect::from_min_size(Pos2::new(center.x + 2.0, btn_y), egui::vec2(btn_w, btn_h));
-    let photo_w = 114.0_f32;
-    let photo_h = 26.0_f32;
-    let photo_rect = Rect::from_min_size(
-        Pos2::new((rect.max.x - photo_w - 10.0).max(rect.min.x + 8.0), btn_y + btn_h + 6.0),
-        egui::vec2(photo_w, photo_h),
-    );
-    let full_gizmo_rect = gizmo_circle_rect.union(proj_rect).union(iso_rect).union(photo_rect);
+    let full_gizmo_rect = gizmo_circle_rect.union(proj_rect).union(iso_rect);
 
     let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
     let pointer_in_gizmo = hover_pos.map_or(false, |p| full_gizmo_rect.contains(p));
@@ -1093,73 +1085,10 @@ fn draw_3d_axis_gizmo(
         ui.ctx().request_repaint();
     }
 
-    // "Foto-realismo" studio PBR toggle button directly on the 3D canvas
-    let mut photo_toggled = false;
-    let photo_hov = hover_pos.map_or(false, |p| photo_rect.contains(p));
-    let photo_active = *photorealistic;
-    let photo_bg = if photo_active {
-        if photo_hov {
-            Color32::from_rgb(0x0f, 0x76, 0x6e)
-        } else {
-            Color32::from_rgb(0x0d, 0x94, 0x88)
-        }
-    } else if photo_hov {
-        Color32::from_rgb(0x33, 0x41, 0x55)
-    } else {
-        disc_bg
-    };
-    let photo_border = if photo_active {
-        Color32::from_rgb(0x5e, 0xea, 0xd4)
-    } else if photo_hov {
-        Color32::from_rgb(0xfb, 0xbf, 0x24)
-    } else {
-        disc_border
-    };
-    let photo_fg = if photo_active || photo_hov || !light_canvas {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(0x0f, 0x17, 0x2a)
-    };
-    painter.rect_filled(photo_rect, 6.0, photo_bg);
-    painter.rect_stroke(
-        photo_rect,
-        6.0,
-        Stroke::new(if photo_active { 1.4_f32 } else { 1.0_f32 }, photo_border),
-        egui::StrokeKind::Inside,
-    );
-    // Crisp vector camera icon inside the Foto-realismo button
-    let ico_cx = photo_rect.min.x + 14.0;
-    let ico_cy = photo_rect.center().y + 0.5;
-    let body_rect = Rect::from_center_size(Pos2::new(ico_cx, ico_cy + 1.0), egui::vec2(12.0, 8.5));
-    let top_rect = Rect::from_center_size(Pos2::new(ico_cx, ico_cy - 4.0), egui::vec2(5.2, 2.6));
-    let ico_col = if photo_active {
-        Color32::from_rgb(0xfe, 0xf0, 0x8a)
-    } else {
-        photo_fg
-    };
-    painter.rect_filled(top_rect, 1.0, ico_col);
-    painter.rect_stroke(body_rect, 1.8, Stroke::new(1.25_f32, ico_col), egui::StrokeKind::Inside);
-    painter.circle_stroke(Pos2::new(ico_cx, ico_cy + 1.0), 2.4, Stroke::new(1.15_f32, ico_col));
-    if photo_active {
-        painter.circle_filled(Pos2::new(ico_cx + 3.8, ico_cy - 1.5), 1.1, Color32::from_rgb(0xfe, 0xf0, 0x8a));
-    }
-    painter.text(
-        Pos2::new(photo_rect.min.x + 25.0, photo_rect.center().y),
-        Align2::LEFT_CENTER,
-        "Foto-realismo",
-        FontId::proportional(11.5),
-        photo_fg,
-    );
-    if primary_clicked && photo_hov {
-        *photorealistic = !*photorealistic;
-        photo_toggled = true;
-        ui.ctx().request_repaint();
-    }
-
     if pointer_in_gizmo {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    (pointer_in_gizmo, photo_toggled)
+    pointer_in_gizmo
 }
 
 fn shade_color(base: [u8; 3], normal: Vec3, view_dir: Vec3) -> Color32 {
@@ -1322,7 +1251,6 @@ pub fn show_3d_viewport(
     numbered_folds: NumberedFoldsUi<'_>,
     light_canvas: bool,
     wireframe: bool,
-    photorealistic: &mut bool,
     studio: &mut StudioControls3D,
     mut photo_ctx: Option<PhotoViewportContext<'_>>,
     exterior_texture: Option<(egui::TextureId, bool)>,
@@ -1363,10 +1291,10 @@ pub fn show_3d_viewport(
     let hover_pos_now = ui.ctx().input(|i| i.pointer.hover_pos());
     result.hovered_canvas = response.hovered() || hover_pos_now.map_or(false, |p| rect.contains(p));
 
-    // Guard top-right XYZ orientation gizmo + Persp/Iso + Foto-realismo button
+    // Guard top-right XYZ orientation gizmo + Persp/Iso buttons
     let gizmo_guard_rect = Rect::from_min_max(
-        Pos2::new(rect.max.x - 128.0, rect.min.y + 4.0),
-        Pos2::new(rect.max.x - 4.0, rect.min.y + 144.0),
+        Pos2::new(rect.max.x - 104.0, rect.min.y + 4.0),
+        Pos2::new(rect.max.x - 4.0, rect.min.y + 114.0),
     );
     // Compute top-left on-canvas Studio / Hendido controls rect & guard it from camera orbit/pick
     let show_studio_overlay = rect.width() >= 250.0 && rect.height() >= 220.0;
@@ -1526,7 +1454,8 @@ pub fn show_3d_viewport(
     }
 
     let (eye, right, up, forward) = cam.basis();
-    let use_photo_gpu = *photorealistic && !wireframe && photo_ctx.is_some();
+    // Photorealistic PBR is the default and sole standard 3D view (when GPU renderer is available and not in wireframe)
+    let use_photo_gpu = !wireframe && photo_ctx.is_some();
 
     // 1. Perspective Floor Grid at Z = 0.0 (hidden in photorealistic studio mode!)
     if !use_photo_gpu {
@@ -2238,12 +2167,8 @@ pub fn show_3d_viewport(
         }
     }
 
-    // 4. Clean 3D HUD overlay + interactive top-right 3D Axis Gizmo & Foto-realismo toggle
-    let (_, photo_toggled) = draw_3d_axis_gizmo(ui, &painter, rect, cam, light_canvas, photorealistic);
-    result.photorealistic_toggled = photo_toggled;
-    if photo_toggled && *photorealistic {
-        studio.panel_open = true;
-    }
+    // 4. Clean 3D HUD overlay + interactive top-right 3D Axis Gizmo
+    let _ = draw_3d_axis_gizmo(ui, &painter, rect, cam, light_canvas);
 
     // 4b. On-canvas 3D Studio & Crease Controls (Profundidad/Ancho hendido + Fuerza/Nitidez de luz)
     if show_studio_overlay {
@@ -2252,7 +2177,7 @@ pub fn show_3d_viewport(
         } else {
             Color32::from_rgba_unmultiplied(0x0f, 0x17, 0x2a, 222)
         };
-        let panel_border = if *photorealistic {
+        let panel_border = if !wireframe {
             Color32::from_rgba_unmultiplied(0x2d, 0xd4, 0xbf, 150)
         } else if light_canvas {
             Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 170)
@@ -2867,8 +2792,6 @@ pub fn show_3d_viewport(
     let badge_pos = Pos2::new(rect.min.x + 12.0, rect.min.y + 10.0);
     let mode_tag = if wireframe {
         " (WIRE)"
-    } else if *photorealistic {
-        " (FOTO-REALISMO)"
     } else {
         ""
     };
@@ -3938,11 +3861,10 @@ mod tests {
         let mut total = 100;
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                let mut photo_on = false;
                 let mut studio = StudioControls3D::default();
                 result = show_3d_viewport(ui, cam, &FoldedMesh3D::default(), progress,
                     &mut false, &mut 1.0, &mut false, &mut total, 2.0, &steps,
-                    Some(0), &[], true, false, NumberedFoldsUi::default(), false, false, &mut photo_on, &mut studio, None, None, None, None, None);
+                    Some(0), &[], true, false, NumberedFoldsUi::default(), false, false, &mut studio, None, None, None, None, None);
             });
         });
         (result, out)
@@ -4083,7 +4005,6 @@ mod tests {
         let start_yaw = cam.yaw;
         let start_pitch = cam.pitch;
         let mut studio = StudioControls3D { panel_open: true, ..Default::default() };
-        let mut photo_on = false;
         let mut total = 100;
         let mut progress = 0.0;
         let mut run_frame = |events: Vec<egui::Event>| {
@@ -4097,7 +4018,7 @@ mod tests {
                     let _ = show_3d_viewport(
                         ui, &mut cam, &FoldedMesh3D::default(), &mut progress,
                         &mut false, &mut 1.0, &mut false, &mut total, 2.0, &[],
-                        None, &[], false, false, NumberedFoldsUi::default(), false, false, &mut photo_on, &mut studio,
+                        None, &[], false, false, NumberedFoldsUi::default(), false, false, &mut studio,
                         None, None, None, None, None,
                     );
                 });
