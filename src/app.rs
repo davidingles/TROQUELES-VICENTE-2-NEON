@@ -3839,8 +3839,7 @@ impl CadApp {
                     }
                 }
             }
-            if self.draft.is_none() && !self.selected.is_empty() && self.transform_drag.is_none()
-                && !self.any_face_pick_active() && self.live_corner_drag.is_none()
+            if self.can_offset_selection()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
             {
                 self.selection_offset_input = Some(String::new());
@@ -4922,20 +4921,98 @@ impl CadApp {
         best.map(|(id, _)| id)
     }
 
+    fn show_bottom_help(&mut self, ctx: &egui::Context, light: bool, panel_border: Color32, text_primary: Color32) {
+        egui::TopBottomPanel::bottom("cad_bottom_help_row")
+            .resizable(false)
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(if light {
+                        Color32::from_rgb(0xe2, 0xe8, 0xf0)
+                    } else {
+                        Color32::from_rgb(0x0b, 0x11, 0x20)
+                    })
+                    .stroke(Stroke::new(1.0_f32, panel_border))
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    self.show_selection_offset(ui);
+                    if self.selection_offset_input.is_some() {
+                        return;
+                    }
+                    ui.separator();
+                    let hint = match self.tool {
+                        _ if self.deselect_mode => "DESELECCIONAR · Clic o cuadro para quitar · Espacio para volver a añadir · P para centrar la vista en el puntero",
+                        Tool::Select => "Seleccionar (V) · Clic o cuadro para añadir · Espacio para deseleccionar · Clic en vértice seleccionado para moverlo · P para centrar la vista · Enter para desplazar X Y · D: borrar",
+                        Tool::Scale => "Escalar (S): clic para escalar por factor · S×2 cerca de una línea: estirar/acortar en su trayectoria (imán a guía inteligente / línea / vértice · Ctrl+clic: posición libre).",
+                        Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
+                        Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
+                        Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
+                        Tool::Align => "Centrado: selecciona 2+ elementos (clic o cuadro de selección) y elige abajo Alinear (Izquierda, Centro H/V, Derecha, Arriba, Abajo) o Repartir equidistante (3+ elementos).",
+                        Tool::Doctor => "Doctor: Limpiar solapadas elimina líneas superpuestas · El dibujante pinta todo azul y detecta hendidos (rojo).",
+                        Tool::Palletize => "Paletizado: Palé Americano/Europeo · Solo dibuja el palé · Calcular / Recalcular (alterna disposiciones 0°/90°) · Fijar (fija el palé y dibuja el siguiente justo al lado).",
+                        Tool::View3D => "3D: Elegir Base · Apoyo · Orden de doblado · Doblado manual · Reset animación (postura actual = fotograma 1) · Animación automática · Vista wire · Material.",
+                        Tool::Texture => "Textura: Añadir imagen · Ajustar (mover, escalar libre/proporción y girar) · Espejar · Multiplicar sobre cartón · Ocultar en 2D · Rotulador a mano.",
+                        Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
+                        Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
+                        Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
+                        Tool::Triangle => "Formas · Triángulo (C×3): 1º clic esquina base, escribe X Y + Enter o 2º clic (Shift: equilátero) · C: Estrella.",
+                        Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
+                        Tool::Zoom => "Zoom: usa el slider abajo para alejar/acercar · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
+                        Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L → Mayús+P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Perpendicular => "Perpendicular (L → Mayús+P): selecciona la línea base (o usa L → Mayús+P para salir directo de la más cercana) y dibuja estrictamente a 90° · Escribe cifra + Enter para longitud exacta.",
+                        Tool::Pen => "Pluma Bézier: clic = esquina · clic + arrastrar = curva · Ctrl/Alt + arrastrar = manejador individual · Abajo: Hacer rectos / Hacer curvo / Convertir a Spline.",
+                        Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
+                        Tool::Parallel => "Contorno: clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
+                        Tool::Mediatriz => "Mediatriz · W: guía · W×2: corte · W×3: hendido rojo · Funciona con paralelas o no paralelas · Si seleccionas 2 líneas antes de pulsar W, ignora las intermedias · Clic izq.: confirmar.",
+                        Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
+                        Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
+                        Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
+                        Tool::Erase => "Delete: haz clic en cualquier círculo, cuadrado, rectángulo, cadena completa, texto o guía para borrarlo (o arrastra un cuadro).",
+                        Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
+                        Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
+                        Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
+                        Tool::StrokeColor => "Trazo/Color: clic o arrastra un cuadro para pintar trazos · Shift+clic: cadena conectada · Ctrl+clic: trazo suelto · Elige color o Alternar Corte/Hendido abajo.",
+                        _ => &self.status,
+                    };
+                    ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(text_primary)).truncate());
+                });
+            });
+    }
+
+    fn can_offset_selection(&self) -> bool {
+        self.draft.is_none() && !self.selected.is_empty() && self.transform_drag.is_none()
+            && !self.any_face_pick_active() && self.live_corner_drag.is_none()
+    }
+
     fn show_selection_offset(&mut self, ui: &mut egui::Ui) {
-        let Some(input) = &mut self.selection_offset_input else { return };
+        let enabled = self.can_offset_selection();
+        let editing = self.selection_offset_input.is_some();
+        let input = self.selection_offset_input.get_or_insert_with(String::new);
         let id = egui::Id::new("selection_offset_xy");
         let (enter, cancel) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
         ui.strong("Desplazar X Y (mm)");
-        let field = ui.add(egui::TextEdit::singleline(input).id(id).desired_width(160.0)
-            .hint_text("12,5 -3.25"));
+        let field = ui.add_enabled(enabled, egui::TextEdit::singleline(&mut *input).id(id)
+            .desired_width(160.0).hint_text("12,5 -3.25"));
+        if !enabled {
+            field.surrender_focus();
+            self.selection_offset_input = None;
+            return;
+        }
+        if !editing {
+            if !field.has_focus() {
+                self.selection_offset_input = None;
+            }
+            return;
+        }
         let delta = geometry::parse_xy_pair(input);
         if !input.is_empty() && delta.is_none() {
             ui.label("Separa X e Y con un espacio");
         } else {
             ui.label("Enter para aplicar · Esc para cancelar");
         }
-        if cancel || field.clicked_elsewhere() || self.selected.is_empty() {
+        if cancel || field.clicked_elsewhere() {
             field.surrender_focus();
             self.selection_offset_input = None;
         } else if enter {
@@ -15377,62 +15454,7 @@ impl eframe::App for CadApp {
         // ====================================================================
         // BOTTOM ROW 3 (bottom-most): Dedicated full-width help, shortcuts & tips strip
         // ====================================================================
-        egui::TopBottomPanel::bottom("cad_bottom_help_row")
-            .resizable(false)
-            .exact_height(if self.selection_offset_input.is_some() { 34.0 } else { 26.0 })
-            .frame(
-                egui::Frame::NONE
-                    .fill(if light {
-                        Color32::from_rgb(0xe2, 0xe8, 0xf0)
-                    } else {
-                        Color32::from_rgb(0x0b, 0x11, 0x20)
-                    })
-                    .stroke(Stroke::new(1.0_f32, panel_border))
-                    .inner_margin(egui::Margin::symmetric(14, 4)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if self.selection_offset_input.is_some() {
-                        self.show_selection_offset(ui);
-                        return;
-                    }
-                    let hint = match self.tool {
-                        _ if self.deselect_mode => "DESELECCIONAR · Clic o cuadro para quitar · Espacio para volver a añadir · P para centrar la vista en el puntero",
-                        Tool::Select => "Seleccionar (V) · Clic o cuadro para añadir · Espacio para deseleccionar · Clic en vértice seleccionado para moverlo · P para centrar la vista · Enter para desplazar X Y · D: borrar",
-                        Tool::Scale => "Escalar (S): clic para escalar por factor · S×2 cerca de una línea: estirar/acortar en su trayectoria (imán a guía inteligente / línea / vértice · Ctrl+clic: posición libre).",
-                        Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
-                        Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
-                        Tool::Stamp => "Estampas: la estampa seleccionada va pegada al puntero · Clic izquierdo: colocar en el diseño · Pulsa 'Añadir' abajo para guardar el diseño actual del lienzo como estampa.",
-                        Tool::Align => "Centrado: selecciona 2+ elementos (clic o cuadro de selección) y elige abajo Alinear (Izquierda, Centro H/V, Derecha, Arriba, Abajo) o Repartir equidistante (3+ elementos).",
-                        Tool::Doctor => "Doctor: Limpiar solapadas elimina líneas superpuestas · El dibujante pinta todo azul y detecta hendidos (rojo).",
-                        Tool::Palletize => "Paletizado: Palé Americano/Europeo · Solo dibuja el palé · Calcular / Recalcular (alterna disposiciones 0°/90°) · Fijar (fija el palé y dibuja el siguiente justo al lado).",
-                        Tool::View3D => "3D: Elegir Base · Apoyo · Orden de doblado · Doblado manual · Reset animación (postura actual = fotograma 1) · Animación automática · Vista wire · Material.",
-                        Tool::Texture => "Textura: Añadir imagen · Ajustar (mover, escalar libre/proporción y girar) · Espejar · Multiplicar sobre cartón · Ocultar en 2D · Rotulador a mano.",
-                        Tool::Transform => "Selecciona trazos, grupos o círculos · Arrastra los cuadritos para ampliar/reducir (Shift: proporcional) · Tirador superior o esquinas externas: girar (Shift: 15°) · Interior: mover.",
-                        Tool::Move => "G: mover · Clic rueda: paralelo con cota · Teclear cifra: distancia exacta (paso 0,5 mm) · Ctrl+Shift+S: repetir copias · G×3 + cifra: suma/resta según estires o encojas.",
-                        Tool::Circle => "Formas · Círculo (C×2): clic en centro, estira y escribe el radio + Enter (paso 0,5 mm) o 2º clic · C: Rectángulo → Círculo → Triángulo → Estrella.",
-                        Tool::Triangle => "Formas · Triángulo (C×3): 1º clic esquina base, escribe X Y + Enter o 2º clic (Shift: equilátero) · C: Estrella.",
-                        Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
-                        Tool::Zoom => "Zoom: usa el slider abajo para alejar/acercar · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
-                        Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L → Mayús+P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
-                        Tool::Perpendicular => "Perpendicular (L → Mayús+P): selecciona la línea base (o usa L → Mayús+P para salir directo de la más cercana) y dibuja estrictamente a 90° · Escribe cifra + Enter para longitud exacta.",
-                        Tool::Pen => "Pluma Bézier: clic = esquina · clic + arrastrar = curva · Ctrl/Alt + arrastrar = manejador individual · Abajo: Hacer rectos / Hacer curvo / Convertir a Spline.",
-                        Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
-                        Tool::Parallel => "Contorno: clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
-                        Tool::Mediatriz => "Mediatriz · W: guía · W×2: corte · W×3: hendido rojo · Funciona con paralelas o no paralelas · Si seleccionas 2 líneas antes de pulsar W, ignora las intermedias · Clic izq.: confirmar.",
-                        Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
-                        Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
-                        Tool::Tangent => "Tangente · 3 trazos: círculo interior · 2 trazos + radio + Enter: círculo R · Línea / Mover tangente: dibuja o mueve líneas/grupos/círculos e imanta al colisionar.",
-                        Tool::Erase => "Delete: haz clic en cualquier círculo, cuadrado, rectángulo, cadena completa, texto o guía para borrarlo (o arrastra un cuadro).",
-                        Tool::Intersect => "I: 1º clic cerca de un trazo abierto y 2º clic cerca de otro para prolongarlos hasta encontrarse.",
-                        Tool::SmartTrim => "T: borra el tramo entre cruces más cercano al cursor · D: Delete (borra trazo completo o guía).",
-                        Tool::Extend => "Extender / Contraer (F): clic o F sobre un trazo para extenderlo o contraerlo automáticamente hasta las colisiones más cercanas a ambos lados del cursor.",
-                        Tool::StrokeColor => "Trazo/Color: clic o arrastra un cuadro para pintar trazos · Shift+clic: cadena conectada · Ctrl+clic: trazo suelto · Elige color o Alternar Corte/Hendido abajo.",
-                        _ => &self.status,
-                    };
-                    ui.label(RichText::new(hint).size(12.5).color(text_primary));
-                });
-            });
+        self.show_bottom_help(ctx, light, panel_border, text_primary);
 
         // ====================================================================
         // BOTTOM ROWS 1-2: Tool options (left, 2-row wrap) + Program/View tray (right, 2 rows)

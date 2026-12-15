@@ -527,10 +527,14 @@ fn enter_focuses_offset_field_and_applies_decimal_xy_as_one_undo() {
     let guide = app.doc.add_guide(GuideOrientation::Vertical(10.));
     app.doc.add_guide(GuideOrientation::Horizontal(40.));
     app.selected.extend([a, text, guide]);
-    let frame = |app: &mut CadApp, events| {
-        let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+    let mut canvas = None;
+    let mut frame = |app: &mut CadApp, events| {
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900., 650.)));
+        let _ = ctx.run(egui::RawInput { events, screen_rect, ..Default::default() }, |ctx| {
             app.handle_shortcuts(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| app.show_selection_offset(ui));
+            app.show_bottom_help(ctx, false, Color32::GRAY, Color32::WHITE);
+            let area = ctx.available_rect();
+            assert_eq!(area, *canvas.get_or_insert(area));
         });
     };
     let enter = || {
@@ -538,6 +542,7 @@ fn enter_focuses_offset_field_and_applies_decimal_xy_as_one_undo() {
         if let egui::Event::Key { pressed, .. } = &mut up { *pressed = false; }
         vec![key_down(Key::Enter), up]
     };
+    frame(&mut app, vec![]);
     frame(&mut app, enter());
     assert!(ctx.memory(|m| m.has_focus(egui::Id::new("selection_offset_xy"))));
     frame(&mut app, vec![egui::Event::Text("2.125".into())]);
@@ -557,6 +562,8 @@ fn enter_focuses_offset_field_and_applies_decimal_xy_as_one_undo() {
     frame(&mut app, vec![key_down(Key::Escape)]);
     assert!(app.selection_offset_input.is_none());
     assert_eq!(app.selected.len(), 3);
+    app.selected.clear();
+    frame(&mut app, vec![]);
 }
 
 #[test]
