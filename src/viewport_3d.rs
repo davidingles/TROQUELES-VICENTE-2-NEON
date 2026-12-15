@@ -300,6 +300,24 @@ impl Camera3D {
             self.distance = new_dist;
             return;
         };
+        let anchor_3d = self.anchor_at_screen_pos(screen_pos, rect, mesh);
+        // Keep the anchor pinned under the mouse cursor while zooming.
+        let k = new_dist / old_dist;
+        self.target = anchor_3d + (self.target - anchor_3d) * k;
+        self.distance = new_dist;
+    }
+
+    pub fn center_at_screen_pos(&mut self, screen_pos: Pos2, mesh: &FoldedMesh3D) {
+        let Some(rect) = self.last_viewport_rect.filter(|r| r.contains(screen_pos)) else { return };
+        let anchor = self.anchor_at_screen_pos(screen_pos, rect, mesh);
+        let (_, right, up, _) = self.basis();
+        // Translate only in the image plane, preserving depth and apparent scale.
+        let delta = anchor - self.target;
+        self.target = self.target + right * delta.dot(right) + up * delta.dot(up);
+    }
+
+    fn anchor_at_screen_pos(&self, screen_pos: Pos2, rect: Rect, mesh: &FoldedMesh3D) -> Vec3 {
+        let old_dist = self.distance.max(20.0);
         let clamped_sp = Pos2::new(
             screen_pos.x.clamp(rect.min.x, rect.max.x),
             screen_pos.y.clamp(rect.min.y, rect.max.y),
@@ -335,7 +353,7 @@ impl Camera3D {
         }
 
         // 2. Fallback: floor plane Z = 0 (or target.z) if ray strikes near the workspace, else camera focal plane
-        let anchor_3d = if best_t.is_finite() {
+        if best_t.is_finite() {
             ro + rd * best_t
         } else {
             let floor_hit = if rd.z.abs() > 0.08 {
@@ -357,12 +375,7 @@ impl Camera3D {
                 };
                 ro + rd * t_fp
             })
-        };
-
-        // Keep `anchor_3d` pinned under the mouse cursor while zooming smoothly toward it!
-        let k = new_dist / old_dist;
-        self.target = anchor_3d + (self.target - anchor_3d) * k;
-        self.distance = new_dist;
+        }
     }
 }
 
@@ -3916,7 +3929,7 @@ mod tests {
     }
 
     #[test]
-    fn test_camera_3d_zoom_at_screen_pos_pins_pointer_target() {
+    fn camera_3d_zoom_pins_pointer_and_pan_centers_it_without_scaling() {
         let mut mesh = FoldedMesh3D::default();
         // Flat panel on Z = 10 spanning X: [-200..200], Y: [-200..200]
         mesh.tris.push(Tri3D {
@@ -3995,6 +4008,15 @@ mod tests {
                 dist_target_after < dist_target_before,
                 "Camera target must move closer to the pointed 3D zone (ortho={ortho})"
             );
+
+            let distance = cam.distance;
+            let (_, depth) = cam.project(focus_pt, rect, eye1, r1, u1, f1).unwrap();
+            cam.center_at_screen_pos(sp_after, &mesh);
+            let (eye2, r2, u2, f2) = cam.basis();
+            let (centered, new_depth) = cam.project(focus_pt, rect, eye2, r2, u2, f2).unwrap();
+            assert!(centered.distance(rect.center()) < 0.01);
+            assert!((depth - new_depth).abs() < 1e-6);
+            assert_eq!(cam.distance, distance);
         }
     }
 

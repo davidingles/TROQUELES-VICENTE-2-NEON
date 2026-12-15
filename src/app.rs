@@ -3380,10 +3380,17 @@ impl CadApp {
             return;
         }
 
-        // Ctrl + P: Imprimir
-        if matches!(shortcut, Some((Key::P, true, _))) {
-            self.print_document();
-            return;
+        if let Some((Key::P, print, with_shift)) = shortcut {
+            if print {
+                self.print_document();
+                return;
+            }
+            if !with_shift {
+                if let Some(pos) = pointer {
+                    self.center_view_at(pos);
+                }
+                return;
+            }
         }
 
         // Ctrl + G / Ctrl + Shift + G (Group / Ungroup)
@@ -4134,26 +4141,18 @@ impl CadApp {
             }
             return;
         }
-        if let Some((Key::P, false, with_shift)) = shortcut {
-            if with_shift && self.tool == Tool::Line {
-                self.set_tool(Tool::Perpendicular);
-                if let Some((base_seg_id, origin, normal)) = self.nearest_segment_foot(self.last_world_mouse) {
-                    self.draft = Some(Draft::PerpendicularLine {
-                        base_seg_id,
-                        origin,
-                        normal,
-                    });
-                    self.line_use_len = false;
-                    self.status = "Perpendicular (L → Mayús+P): dibuja en perpendicular desde el vector más cercano · Clic izq. o escribe longitud + Enter.".into();
-                } else {
-                    self.status = "Perpendicular (L → Mayús+P): selecciona la línea base de la que quieres sacar la perpendicular.".into();
-                }
-                return;
-            }
-            if !with_shift {
-                if let Some(pos) = pointer {
-                    self.center_view_at(pos);
-                }
+        if matches!(shortcut, Some((Key::P, false, true))) && self.tool == Tool::Line {
+            self.set_tool(Tool::Perpendicular);
+            if let Some((base_seg_id, origin, normal)) = self.nearest_segment_foot(self.last_world_mouse) {
+                self.draft = Some(Draft::PerpendicularLine {
+                    base_seg_id,
+                    origin,
+                    normal,
+                });
+                self.line_use_len = false;
+                self.status = "Perpendicular (L → Mayús+P): dibuja en perpendicular desde el vector más cercano · Clic izq. o escribe longitud + Enter.".into();
+            } else {
+                self.status = "Perpendicular (L → Mayús+P): selecciona la línea base de la que quieres sacar la perpendicular.".into();
             }
             return;
         }
@@ -4912,6 +4911,65 @@ impl CadApp {
         best.map(|(id, _)| id)
     }
 
+    fn update_selection(&mut self, ids: impl IntoIterator<Item = u64>, ctrl: bool) {
+        if self.deselect_mode || ctrl {
+            for id in ids {
+                self.selected.remove(&id);
+            }
+            if self.last_anchor.is_some_and(|id| !self.selected.contains(&id)) {
+                self.last_anchor = None;
+            }
+        } else {
+            self.selected.extend(ids);
+        }
+    }
+
+    fn select_segment(&mut self, id: u64, ctrl: bool) {
+        let Some(idx) = self.doc.find_segment_index(id) else { return };
+        let seg = &self.doc.segments[idx];
+        if self.select_same_color && self.tool == Tool::Select {
+            self.select_same_color = false;
+            let color = seg.effective_rgb();
+            let ids: Vec<_> = self.doc.segments.iter()
+                .filter(|s| s.effective_rgb() == color)
+                .map(|s| s.id)
+                .collect();
+            self.update_selection(ids, ctrl);
+        } else if let Some(group) = seg.group_id.filter(|_| !ctrl) {
+            // Space works on the whole group. Ctrl still removes just the clicked stroke.
+            let ids: Vec<_> = self.doc.segments.iter()
+                .filter(|s| s.group_id == Some(group))
+                .map(|s| s.id)
+                .collect();
+            self.update_selection(ids, ctrl);
+            // Ctrl+A also includes the Bézier path itself, in addition to its segments.
+            if self.deselect_mode && self.doc.bezier_paths.iter().any(|path| path.id == group) {
+                self.selected.remove(&group);
+            }
+        } else {
+            self.update_selection([id], ctrl);
+        }
+        if self.selected.contains(&id) {
+            self.last_anchor = Some(id);
+        }
+    }
+
+    fn select_in_box(&mut self, min: Vec2, max: Vec2, ctrl: bool) {
+        let mut ids = self.spatial.segments_in_box(&self.doc, min, max);
+        if self.tool != Tool::Transform {
+            ids.extend(self.spatial.guides_in_box(&self.doc, min, max));
+            let inside = |p: Vec2| p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
+            ids.extend(self.doc.dimensions.iter().filter_map(|d| {
+                let (a, b) = d.line_endpoints();
+                let mid = d.text_pos.unwrap_or_else(|| d.line_midpoint());
+                (geometry::segment_intersects_box(a, b, min, max) || inside(mid)).then_some(d.id)
+            }));
+            ids.extend(self.doc.texts.iter().filter(|t| inside(t.pos)).map(|t| t.id));
+        }
+        self.update_selection(ids, ctrl);
+        self.status = format!("{} elemento(s) seleccionado(s).", self.selected.len());
+    }
+
     fn select_all(&mut self) {
         self.selected.clear();
         for s in &self.doc.segments {
@@ -5421,7 +5479,7 @@ impl CadApp {
                         }
                         return;
                     }
-                    if !ctrl && !shift && !self.selected.is_empty() {
+                    if !self.deselect_mode && !ctrl && !shift && !self.selected.is_empty() {
                         let vertex_tol = 12.0 / self.cam.zoom.max(0.05);
                         if let Some((seg_id, move_p1, _, fixed_pt)) =
                             self.find_selected_segment_vertex_world(world_raw, vertex_tol)
@@ -5436,140 +5494,20 @@ impl CadApp {
                         }
                     }
                 }
-                if let Some(tid) = self.nearest_text_item(world_raw, hit_tol * 1.4) {
-                    if ctrl {
-                        if self.selected.remove(&tid) {
-                            self.status = format!("Texto deseleccionado ({} seleccionado(s)).", self.selected.len());
-                        }
-                    } else if shift {
-                        self.selected.insert(tid);
-                        self.status = format!("Texto añadido a la selección ({} seleccionado(s)).", self.selected.len());
-                    } else if self.selected.len() == 1 && self.selected.contains(&tid) {
-                        self.selected.clear();
-                        self.status = "Selección limpiada.".into();
-                    } else {
-                        self.selected.clear();
-                        self.selected.insert(tid);
-                        self.status = "Texto seleccionado (D/Supr: borrar · Herramienta Texto: editar).".into();
-                    }
-                    return;
-                }
-                if let Some(did) = self.nearest_dimension(world_raw, hit_tol * 1.5) {
-                    if ctrl {
-                        self.selected.remove(&did);
-                    } else if shift {
-                        self.selected.insert(did);
-                    } else if self.selected.len() == 1 && self.selected.contains(&did) {
-                        self.selected.clear();
-                    } else {
-                        self.selected.clear();
-                        self.selected.insert(did);
-                    }
+                if let Some(id) = self.nearest_text_item(world_raw, hit_tol * 1.4)
+                    .or_else(|| self.nearest_dimension(world_raw, hit_tol * 1.5))
+                {
+                    self.update_selection([id], ctrl);
                     self.last_anchor = None;
-                    self.status = if self.selected.is_empty() {
-                        "Selección limpiada.".into()
-                    } else if ctrl {
-                        format!("Cota deseleccionada ({} seleccionado(s)).", self.selected.len())
-                    } else if shift {
-                        format!("Cota añadida ({} seleccionado(s)).", self.selected.len())
-                    } else {
-                        "Cota seleccionada (D/Supr: borrar · Shift+N: mover número).".into()
-                    };
-                    return;
-                }
-                let hit = self.nearest_segment_or_guide(world_raw, hit_tol * 1.8, true);
-                if let Some((id, is_guide)) = hit {
+                } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 1.8, false) {
                     if is_guide {
-                        if ctrl {
-                            if self.selected.remove(&id) {
-                                self.status = format!("Guía deseleccionada ({} seleccionado(s)).", self.selected.len());
-                            }
-                        } else if shift {
-                            self.selected.insert(id);
-                            self.status = format!("Guía añadida a la selección ({}).", self.selected.len());
-                        } else if self.selected.len() == 1 && self.selected.contains(&id) {
-                            self.selected.clear();
-                            self.last_anchor = None;
-                            self.status = "Selección limpiada.".into();
-                        } else {
-                            self.selected.clear();
-                            self.selected.insert(id);
-                            self.last_anchor = None;
-                            self.status = "Guía seleccionada (G: mover · P: paralelo · D/Supr: borrar).".into();
-                        }
-                    } else if self.select_same_color {
-                        if let Some(idx) = self.doc.find_segment_index(id) {
-                            let target_rgb = self.doc.segments[idx].effective_rgb();
-                            let same_ids: Vec<u64> = self
-                                .doc
-                                .segments
-                                .iter()
-                                .filter(|s| s.effective_rgb() == target_rgb)
-                                .map(|s| s.id)
-                                .collect();
-                            if ctrl {
-                                for sid in &same_ids {
-                                    self.selected.remove(sid);
-                                }
-                                self.status = format!("Color deseleccionado ({} seleccionado(s)).", self.selected.len());
-                            } else if shift {
-                                self.selected.extend(same_ids);
-                                self.last_anchor = Some(id);
-                                self.status = format!("Mismo color añadido ({} trazo(s) seleccionado(s)).", self.selected.len());
-                            } else {
-                                self.selected.clear();
-                                self.selected.extend(same_ids);
-                                self.last_anchor = Some(id);
-                                self.status = format!("Mismo color: {} trazo(s) seleccionado(s).", self.selected.len());
-                            }
-                            // Un solo uso: se desactiva automáticamente tras seleccionar
-                            self.select_same_color = false;
-                        }
-                    } else if ctrl {
-                        if self.selected.remove(&id) {
-                            self.status = format!("Trazo deseleccionado ({} seleccionado(s)).", self.selected.len());
-                        }
-                    } else if shift {
-                        // Shift+clic: añadir este trazo (o su grupo explícito) sin deseleccionar los anteriores
-                        if let Some(idx) = self.doc.find_segment_index(id) {
-                            if let Some(gid) = self.doc.segments[idx].group_id {
-                                for s in &self.doc.segments {
-                                    if s.group_id == Some(gid) {
-                                        self.selected.insert(s.id);
-                                    }
-                                }
-                            } else {
-                                self.selected.insert(id);
-                            }
-                        }
-                        self.last_anchor = Some(id);
-                        self.status = format!("{} trazo(s) seleccionado(s) (Shift+clic).", self.selected.len());
-                    } else if self.selected.len() == 1 && self.selected.contains(&id) {
-                        self.selected.clear();
+                        self.update_selection([id], ctrl);
                         self.last_anchor = None;
-                        self.status = "Selección limpiada.".into();
                     } else {
-                        self.selected.clear();
-                        // Respect explicit Ctrl+G groups (NOT rectangles, which have group_id = None!)
-                        if let Some(idx) = self.doc.find_segment_index(id) {
-                            if let Some(gid) = self.doc.segments[idx].group_id {
-                                for s in &self.doc.segments {
-                                    if s.group_id == Some(gid) {
-                                        self.selected.insert(s.id);
-                                    }
-                                }
-                            } else {
-                                self.selected.insert(id);
-                            }
-                        }
-                        self.last_anchor = Some(id);
-                        self.status = format!("{} trazo(s) seleccionado(s).", self.selected.len());
+                        self.select_segment(id, ctrl);
                     }
-                } else if !shift && !ctrl {
-                    self.selected.clear();
-                    self.last_anchor = None;
-                    self.status = "No hay trazos ni guías en el lienzo.".into();
                 }
+                self.status = format!("{} elemento(s) seleccionado(s).", self.selected.len());
             }
             Tool::Line => {
                 if self.line_bezier_mode && self.draft.is_none() {
@@ -6786,41 +6724,11 @@ impl CadApp {
             Tool::Transform => {
                 // Clicking outside the transform box selects a segment/group/circle so its transform box appears immediately
                 if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
-                    if ctrl {
-                        self.selected.remove(&id);
-                    } else if shift {
-                        if let Some(idx) = self.doc.find_segment_index(id) {
-                            if let Some(gid) = self.doc.segments[idx].group_id {
-                                for s in &self.doc.segments {
-                                    if s.group_id == Some(gid) {
-                                        self.selected.insert(s.id);
-                                    }
-                                }
-                            } else {
-                                self.selected.insert(id);
-                            }
-                        }
-                    } else {
-                        self.selected.clear();
-                        if let Some(idx) = self.doc.find_segment_index(id) {
-                            if let Some(gid) = self.doc.segments[idx].group_id {
-                                for s in &self.doc.segments {
-                                    if s.group_id == Some(gid) {
-                                        self.selected.insert(s.id);
-                                    }
-                                }
-                            } else {
-                                self.selected.insert(id);
-                            }
-                        }
-                    }
+                    self.select_segment(id, ctrl);
                     self.status = format!(
                         "Transformar ({} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar.",
                         self.selected.len()
                     );
-                } else if !shift && !ctrl {
-                    self.selected.clear();
-                    self.status = "Transformar: selecciona trazos, grupos o círculos (clic o cuadro).".into();
                 }
             }
             Tool::Stretch => {
@@ -8323,6 +8231,10 @@ impl CadApp {
                     Tool::StrokeColor => (
                         Color32::from_rgba_unmultiplied(active_col.r(), active_col.g(), active_col.b(), 42),
                         active_col,
+                    ),
+                    _ if self.deselect_mode || ctrl => (
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 38),
+                        Color32::from_rgb(245, 158, 11),
                     ),
                     _ => (
                         Color32::from_rgba_unmultiplied(0, 192, 135, 38),
@@ -19141,7 +19053,14 @@ impl eframe::App for CadApp {
                 if marquee_tool && response.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(sp) = self.last_screen_mouse {
                         let w = self.cam.screen_to_world(canvas_rect, sp);
-                        self.draft = Some(Draft::Marquee { start: w, current: w });
+                        let start = if matches!(self.tool, Tool::Select | Tool::Align | Tool::Transform | Tool::Palletize) {
+                            ctx.input(|i| i.pointer.press_origin())
+                                .map(|pos| self.cam.screen_to_world(canvas_rect, pos))
+                                .unwrap_or(w)
+                        } else {
+                            w
+                        };
+                        self.draft = Some(Draft::Marquee { start, current: w });
                     }
                 }
                 if marquee_tool && response.dragged_by(egui::PointerButton::Primary) {
@@ -19159,60 +19078,7 @@ impl eframe::App for CadApp {
                             let max = Vec2::new(start.x.max(current.x), start.y.max(current.y));
                             match self.tool {
                                 Tool::Select | Tool::Align | Tool::Transform | Tool::Palletize => {
-                                    let seg_ids = self.spatial.segments_in_box(&self.doc, min, max);
-                                    let guide_ids = if self.tool == Tool::Transform {
-                                        Vec::new()
-                                    } else {
-                                        self.spatial.guides_in_box(&self.doc, min, max)
-                                    };
-                                    let dim_ids: Vec<u64> = if self.tool == Tool::Transform {
-                                        Vec::new()
-                                    } else {
-                                        self.doc
-                                            .dimensions
-                                            .iter()
-                                            .filter(|d| {
-                                                let (a, b) = d.line_endpoints();
-                                                let mid = d.text_pos.unwrap_or_else(|| d.line_midpoint());
-                                                geometry::segment_intersects_box(a, b, min, max)
-                                                    || (mid.x >= min.x && mid.x <= max.x && mid.y >= min.y && mid.y <= max.y)
-                                            })
-                                            .map(|d| d.id)
-                                            .collect()
-                                    };
-                                    let n_s = seg_ids.len();
-                                    let n_g = guide_ids.len();
-                                    let n_d = dim_ids.len();
-                                    let box_ids: Vec<u64> = seg_ids.into_iter().chain(guide_ids).chain(dim_ids).collect();
-                                    if shift {
-                                        self.selected.extend(box_ids);
-                                    } else if ctrl {
-                                        for id in &box_ids {
-                                            self.selected.remove(id);
-                                        }
-                                    } else {
-                                        self.selected = box_ids.into_iter().collect();
-                                    }
-                                    let total_sel = self.selected.len();
-                                    self.status = if self.tool == Tool::Transform {
-                                        format!(
-                                            "Transformar ({total_sel} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar."
-                                        )
-                                    } else if shift {
-                                        format!("{total_sel} elemento(s) seleccionados (Shift+cuadro).")
-                                    } else if ctrl {
-                                        format!("{total_sel} elemento(s) seleccionados tras deseleccionar (Ctrl+cuadro).")
-                                    } else if n_d > 0 && n_s == 0 && n_g == 0 {
-                                        format!("{n_d} cota(s) seleccionada(s). Pulsa D/Supr para borrarlas.")
-                                    } else if n_g > 0 || n_d > 0 {
-                                        format!(
-                                            "{n_s} trazo(s), {n_g} guía(s) y {n_d} cota(s) seleccionados. Pulsa G para mover o D/Supr para borrar."
-                                        )
-                                    } else {
-                                        format!(
-                                            "{n_s} trazo(s) seleccionados. Pulsa G para mover o D/Supr para borrar."
-                                        )
-                                    };
+                                    self.select_in_box(min, max, ctrl);
                                 }
                                 Tool::Stretch => {
                                     let targets = geometry::collect_stretch_targets(&self.doc, min, max);

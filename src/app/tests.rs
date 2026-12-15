@@ -458,6 +458,109 @@ fn set_final_keyframe_stretches_numbered_and_track_animations_to_full_duration()
     assert!(deg_at(&app, 2.0, flaps[1]).abs() < 0.5);
 }
 
+fn key_down(key: Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn shortcut_frame(app: &mut CadApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let input = egui::RawInput { events, ..Default::default() };
+    let _ = ctx.run(input, |ctx| app.handle_shortcuts(ctx));
+}
+
+#[test]
+fn selection_adds_by_default_and_space_toggles_removal_once_per_press() {
+    let mut app = CadApp::default();
+    let ctx = egui::Context::default();
+    let a = app.doc.add_segment(Vec2::ZERO, Vec2::new(50., 0.), StrokeKind::Cut, None, None).unwrap();
+    let b = app.doc.add_segment(Vec2::new(0., 40.), Vec2::new(50., 40.), StrokeKind::Fold, None, Some(99)).unwrap();
+    let c = app.doc.add_segment(Vec2::new(0., 60.), Vec2::new(50., 60.), StrokeKind::Fold, None, Some(99)).unwrap();
+    let text = app.doc.add_text(Vec2::new(25., 90.), "Caja".into(), 5., [0; 3]);
+    let guide = app.doc.add_guide(GuideOrientation::Horizontal(110.));
+    let click = |app: &mut CadApp, x, y| {
+        let p = Vec2::new(x, y);
+        app.handle_canvas_click(p, p, 2., false, false);
+    };
+    click(&mut app, 25., 0.);
+    click(&mut app, 25., 40.);
+    click(&mut app, 25., 40.);
+    assert_eq!(app.selected, HashSet::from([a, b, c]));
+    let (min, max) = (Vec2::new(10., 80.), Vec2::new(40., 120.));
+    app.select_in_box(min, max, false);
+    assert_eq!(app.selected, HashSet::from([a, b, c, text, guide]));
+
+    shortcut_frame(&mut app, &ctx, vec![key_down(Key::Space)]);
+    shortcut_frame(&mut app, &ctx, vec![key_down(Key::Space)]); // held, egui marks a repeat
+    assert!(app.deselect_mode && app.tool == Tool::Select);
+    click(&mut app, 0., 40.);
+    assert!(app.draft.is_none());
+    assert_eq!(app.selected, HashSet::from([a, text, guide]));
+    click(&mut app, 25., 60.);
+    app.select_in_box(min, max, false);
+    click(&mut app, 1000., 1000.);
+    assert_eq!(app.selected, HashSet::from([a]));
+
+    let mut release = key_down(Key::Space);
+    if let egui::Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    shortcut_frame(&mut app, &ctx, vec![release, key_down(Key::Space)]);
+    assert!(!app.deselect_mode);
+    click(&mut app, 25., 90.);
+    click(&mut app, 25., 110.);
+    assert_eq!(app.selected, HashSet::from([a, text, guide]));
+}
+
+#[test]
+fn p_centers_pointer_at_key_down_and_keeps_zoom_selection_and_line_draft() {
+    let mut app = CadApp::default();
+    let ctx = egui::Context::default();
+    let rect = Rect::from_min_max(Pos2::new(60., 80.), Pos2::new(900., 650.));
+    app.last_canvas_rect = Some(rect);
+    app.cam.center = Vec2::new(35., -20.);
+    app.cam.zoom = 3.75;
+    app.set_tool(Tool::Line);
+    app.draft = Some(Draft::LineStart(Vec2::ZERO));
+    app.selected.insert(1);
+    let at_press = Pos2::new(245., 516.);
+    let later = Pos2::new(640., 256.);
+    let target = app.cam.screen_to_world(rect, at_press);
+    shortcut_frame(&mut app, &ctx, vec![
+        egui::Event::PointerMoved(at_press), key_down(Key::P), egui::Event::PointerMoved(later),
+    ]);
+    assert_eq!(app.cam.world_to_screen(rect, target), rect.center());
+    assert_eq!(app.cam.zoom, 3.75);
+    assert!(app.tool == Tool::Line && matches!(app.draft, Some(Draft::LineStart(_))));
+    assert!(app.selected.contains(&1));
+    assert_eq!(Tool::Pen.shortcut_key(), None);
+    shortcut_frame(&mut app, &ctx, vec![key_down(Key::P)]);
+    assert_eq!(app.cam.world_to_screen(rect, target), rect.center());
+}
+
+#[test]
+fn p_in_split_view_only_pans_the_view_under_the_pointer() {
+    let mut app = CadApp::default();
+    let ctx = egui::Context::default();
+    app.view_mode = ViewMode::Split;
+    app.last_canvas_rect = Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(400., 400.)));
+    app.cam_3d.last_viewport_rect = Some(Rect::from_min_max(Pos2::new(420., 0.), Pos2::new(820., 400.)));
+    let before = app.cam_3d.target;
+    shortcut_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(730., 185.))]);
+    shortcut_frame(&mut app, &ctx, vec![key_down(Key::P)]);
+    assert!((app.cam_3d.target - before).len() > 1.);
+    assert_eq!(app.cam.center, Vec2::ZERO);
+    assert_eq!(app.tool, Tool::Select);
+    let after = app.cam_3d.target;
+    app.center_view_at(Pos2::new(410., 80.)); // gap between views
+    assert_eq!((app.cam_3d.target - after).len(), 0.);
+    assert_eq!(app.cam.center, Vec2::ZERO);
+}
+
 #[test]
 fn select_vertex_move_snaps_magnetically_and_ctrl_places_freely() {
     let mut app = CadApp::default();
