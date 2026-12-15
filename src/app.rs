@@ -9339,7 +9339,7 @@ impl CadApp {
             .and_then(|n| n.to_str())
             .unwrap_or("archivo")
             .to_string();
-        if ext == "ai" {
+        if matches!(ext.as_str(), "ai" | "pdf") {
             self.start_ai(ctx, path, None, false);
             return;
         }
@@ -9349,7 +9349,7 @@ impl CadApp {
                 .map_err(|e| format!("Error leyendo archivo: {e}"))
                 .and_then(|text| if ext == "dxf" { io_cad::import_dxf(&text) } else { io_cad::import_svg(&text) })
                 .map(|document| Project { document, workspace: None }),
-            _ => Err("Abre un proyecto JSON o un diseño AI, SVG o DXF.".into()),
+            _ => Err("Abre un proyecto JSON o un diseño AI, PDF, SVG o DXF.".into()),
         };
         match loaded {
             Ok(project) => {
@@ -9420,9 +9420,10 @@ impl CadApp {
 
     fn action_open_any(&mut self, ctx: &egui::Context) {
         let Some(path) = self.project_dialog()
-            .set_title("Abrir diseño (AI / SVG / DXF / JSON)")
-            .add_filter("Todos los diseños (AI, SVG, DXF, JSON)", &["ai", "svg", "dxf", "json"])
+            .set_title("Abrir diseño (AI / PDF / SVG / DXF / JSON)")
+            .add_filter("Todos los diseños (AI, PDF, SVG, DXF, JSON)", &["ai", "pdf", "svg", "dxf", "json"])
             .add_filter("Adobe Illustrator", &["ai"])
+            .add_filter("PDF con capas", &["pdf"])
             .add_filter("SVG", &["svg"])
             .add_filter("DXF", &["dxf"])
             .add_filter("Proyecto JSON", &["json"])
@@ -13640,7 +13641,7 @@ public class MapiHelper {{\n\
                             ),
                             (
                                 "Exportación 1:1 mm, PDF y Recientes",
-                                "Ctrl+S guarda el proyecto editable (.tv2.json) con plegado y gráfica. Ctrl+O abre proyectos, AI, SVG y DXF. Exporta en SVG o DXF 1:1, PDF, GLB, OBJ y Blender. Usa ↑↓, Tab y Enter en Guardar y Recientes.",
+                                "Ctrl+S guarda el proyecto editable (.tv2.json) con plegado y gráfica. Ctrl+O abre proyectos, AI, PDF, SVG y DXF. Exporta en SVG o DXF 1:1, PDF, GLB, OBJ y Blender. Usa ↑↓, Tab y Enter en Guardar y Recientes.",
                             ),
                         ];
 
@@ -14378,7 +14379,7 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { yellow_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_folder_icon(p, rect.shrink(3.0), yellow_ico);
-                        if resp.on_hover_text("Abrir diseño (Ctrl+O) · AI, SVG, DXF, JSON").clicked() {
+                        if resp.on_hover_text("Abrir diseño (Ctrl+O) · AI, PDF, SVG, DXF, JSON").clicked() {
                             self.action_open_any(ctx);
                         }
                     }
@@ -14770,8 +14771,8 @@ impl eframe::App for CadApp {
                         }
                     }
 
-                    if self.ai_source().is_some() && ui.button("Capas AI")
-                        .on_hover_text("Elegir capas visibles y actualizar la gráfica desde Illustrator").clicked()
+                    if self.ai_source().is_some() && ui.button(self.ai_layers_label())
+                        .on_hover_text("Elegir capas visibles y actualizar la gráfica desde el archivo original").clicked()
                     {
                         self.ai.layers = self.ai_source().cloned();
                     }
@@ -17512,7 +17513,7 @@ impl eframe::App for CadApp {
                         }
                         Tool::Texture => {
                             if self.ai_source().is_some()
-                                && opt_action_btn(ui, "Capas AI", Color32::from_rgb(0x02, 0x84, 0xc7))
+                                && opt_action_btn(ui, self.ai_layers_label(), Color32::from_rgb(0x02, 0x84, 0xc7))
                             {
                                 self.ai.layers = self.ai_source().cloned();
                             }

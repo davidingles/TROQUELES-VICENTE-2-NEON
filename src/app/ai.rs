@@ -17,7 +17,20 @@ pub(super) struct Panel {
     retry: Option<PathBuf>,
 }
 
+fn is_pdf(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
 impl CadApp {
+    pub(super) fn ai_layers_label(&self) -> &'static str {
+        if self.ai_source().is_some_and(|s| s.pdf) {
+            "Capas PDF"
+        } else {
+            "Capas AI"
+        }
+    }
+
     pub(super) fn ai_source(&self) -> Option<&Source> {
         self.artwork.as_ref()?.photo.as_ref()?.illustrator.as_ref()
     }
@@ -56,14 +69,14 @@ impl CadApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
-            Err(_) => Err("El lector de Illustrator se interrumpió.".into()),
+            Err(_) => Err("El lector de capas se interrumpió.".into()),
             Ok(result) => result,
         };
         let job = self.ai.job.take().unwrap();
         match result {
             Err(error) => {
                 self.ai.error = Some(error);
-                if !job.native && !job.refresh {
+                if !job.native && !job.refresh && !is_pdf(&job.path) {
                     self.ai.retry = Some(job.path);
                 }
             }
@@ -74,12 +87,14 @@ impl CadApp {
                         .ai_source()
                         .is_none_or(|src| src.geometry != data.source.geometry)
                     {
-                        self.ai.error =
-                            Some("La imagen activa ha cambiado. Vuelve a abrir Capas AI.".into());
+                        self.ai.error = Some(
+                            "La imagen activa ha cambiado. Vuelve a abrir el panel de capas."
+                                .into(),
+                        );
                         return;
                     }
                     self.attach_ai_photo(ctx, *data, true);
-                    self.status = "Gráfica de Illustrator actualizada en 2D y 3D.".into();
+                    self.status = "Gráfica actualizada en 2D y 3D.".into();
                 } else if self.confirm_replace() {
                     self.import_ai(ctx, *data);
                     self.record_recent_saved(&job.path);
@@ -90,6 +105,7 @@ impl CadApp {
     }
 
     pub(super) fn import_ai(&mut self, ctx: &egui::Context, mut data: Import) {
+        let format = if data.source.pdf { "PDF" } else { "AI" };
         let inferred = data.inferred;
         let die = data.source.names[data.source.die].clone();
         self.replace_document(std::mem::take(&mut data.document));
@@ -111,7 +127,7 @@ impl CadApp {
         self.fold_progress = if hinges > 0 { 1.0 } else { 0.0 };
         self.ensure_mesh_3d();
         self.status = format!(
-            "AI · {die} · {} trazos · {} caras · {hinges} bisagras · {}",
+            "{format} · {die} · {} trazos · {} caras · {hinges} bisagras · {}",
             self.doc.segments.len(),
             self.planar.faces.iter().filter(|f| !f.is_hole).count(),
             if inferred {
@@ -180,7 +196,7 @@ impl CadApp {
 
     pub(super) fn show_ai_windows(&mut self, ctx: &egui::Context) {
         if self.ai.job.is_some() {
-            egui::Window::new("Importando Illustrator")
+            egui::Window::new("Importando diseño")
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -196,7 +212,7 @@ impl CadApp {
         if let Some(message) = &self.ai.error {
             let mut open = true;
             let mut retry = false;
-            egui::Window::new("Adobe Illustrator").open(&mut open).default_width(420.).show(ctx, |ui| {
+            egui::Window::new("Importación AI / PDF").open(&mut open).default_width(420.).show(ctx, |ui| {
                 ui.label(message);
                 if self.ai.retry.is_some() {
                     ui.separator();
@@ -221,33 +237,38 @@ impl CadApp {
                 self.ai.retry = None;
             }
         }
-        if let Some((_, choice)) = &mut self.ai.choice {
+        if let Some((path, choice)) = &mut self.ai.choice {
+            let pdf = is_pdf(path);
             let mut open = true;
             let mut accept = false;
-            egui::Window::new("Importar desde Illustrator")
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    if choice.empty {
-                        ui.label("La capa detectada está vacía o no tiene trazos en el PDF.");
-                    }
-                    if choice.pages > 1 {
-                        ui.add(
-                            egui::Slider::new(&mut choice.page, 0..=choice.pages - 1)
-                                .custom_formatter(|n, _| format!("{}", n as usize + 1))
-                                .text("Mesa de trabajo"),
-                        );
-                    }
-                    ui.label("Elige la capa que contiene solo el troquel.");
-                    egui::ComboBox::from_id_salt("ai_die")
-                        .selected_text(&choice.names[choice.die])
-                        .show_ui(ui, |ui| {
-                            for (i, name) in choice.names.iter().enumerate() {
-                                ui.selectable_value(&mut choice.die, i, name);
-                            }
-                        });
-                    ui.label("Las demás capas visibles se usarán como textura.");
-                    accept = ui.button("Importar").clicked();
-                });
+            egui::Window::new(if pdf {
+                "Importar PDF"
+            } else {
+                "Importar desde Illustrator"
+            })
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if choice.empty {
+                    ui.label("La capa detectada está vacía o no tiene trazos en el PDF.");
+                }
+                if choice.pages > 1 {
+                    ui.add(
+                        egui::Slider::new(&mut choice.page, 0..=choice.pages - 1)
+                            .custom_formatter(|n, _| format!("{}", n as usize + 1))
+                            .text(if pdf { "Página" } else { "Mesa de trabajo" }),
+                    );
+                }
+                ui.label("Elige la capa que contiene solo el troquel.");
+                egui::ComboBox::from_id_salt("ai_die")
+                    .selected_text(&choice.names[choice.die])
+                    .show_ui(ui, |ui| {
+                        for (i, name) in choice.names.iter().enumerate() {
+                            ui.selectable_value(&mut choice.die, i, name);
+                        }
+                    });
+                ui.label("Las demás capas visibles se usarán como textura.");
+                accept = ui.button("Importar").clicked();
+            });
             if accept {
                 let (path, choice) = self.ai.choice.take().unwrap();
                 self.start_ai(
@@ -269,11 +290,12 @@ impl CadApp {
         if self.ai_source().is_none() {
             self.ai.layers = None;
         }
+        let title = self.ai_layers_label();
         if let Some(src) = &mut self.ai.layers {
             let mut open = true;
             let mut apply = false;
-            egui::Window::new("Capas AI").open(&mut open).default_width(320.).show(ctx, |ui| {
-                ui.strong(format!("Mesa {} · Gráfica exterior", src.page + 1));
+            egui::Window::new(title).open(&mut open).default_width(320.).show(ctx, |ui| {
+                ui.strong(format!("{} {} · Gráfica exterior", if src.pdf { "Página" } else { "Mesa" }, src.page + 1));
                 ui.label(format!("{} trazos · {} caras · {} bisagras", self.doc.segments.len(),
                     self.planar.faces.iter().filter(|f| !f.is_hole).count(), self.planar.hinges.len()));
                 ui.label("Elige qué capas se imprimen sobre el troquel 2D y 3D.");
@@ -288,16 +310,19 @@ impl CadApp {
                     }
                 });
                 ui.separator();
-                ui.label("Se vuelve a leer la gráfica guardada en el AI. Se conservan el troquel y los pliegues editados aquí.");
-                let label = if src.native { "Actualizar con Illustrator (copia temporal)" } else { "Actualizar textura desde AI" };
+                ui.label("Se vuelve a leer la gráfica guardada en el archivo original. Se conservan el troquel y los pliegues editados aquí.");
+                let label = if src.native { "Actualizar con Illustrator (copia temporal)" } else if src.pdf { "Actualizar textura desde PDF" } else { "Actualizar textura desde AI" };
                 apply = ui.button(label).clicked();
             });
             if apply {
                 let mut path = src.path.clone();
                 if !path.is_file() {
                     let Some(file) = rfd::FileDialog::new()
-                        .set_title("Localizar AI original")
-                        .add_filter("Illustrator", &["ai"])
+                        .set_title("Localizar archivo original")
+                        .add_filter(
+                            if src.pdf { "PDF" } else { "Illustrator" },
+                            &[if src.pdf { "pdf" } else { "ai" }],
+                        )
                         .pick_file()
                     else {
                         return;
@@ -316,6 +341,85 @@ impl CadApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_page_choice_and_flattened_pdf_error() {
+        let file = std::env::temp_dir().join(format!("capas-{}.PDF", std::process::id()));
+        let flat = file.with_extension("flat.pdf");
+        let fixture = r#"
+import sys
+import pymupdf as pdf
+d = pdf.open()
+d.new_page()
+d.save(sys.argv[2])
+p = d.new_page(width=200, height=150)
+art = d.add_ocg("Arte")
+die = d.add_ocg("TQ")
+p.draw_rect((12, 12, 180, 130), color=None, fill=(0, 1, 0), oc=art)
+p.draw_rect((20, 20, 164, 120), color=(0, 0, 1), oc=die)
+p.draw_line((92, 20), (92, 120), color=(1, 0, 0), oc=die)
+d.save(sys.argv[1])
+"#;
+        assert!(illustrator::python()
+            .args(["-I", "-c", fixture])
+            .arg(&file)
+            .arg(&flat)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let mut app = CadApp::default();
+        let ctx = egui::Context::default();
+        for path in [&flat, &file] {
+            app.open_recent_file(&ctx, path.clone());
+            let start = std::time::Instant::now();
+            while app.ai.job.is_some() {
+                assert!(start.elapsed().as_secs() < 30);
+                app.poll_ai(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if path == &flat {
+                assert!(app.ai.error.as_deref().unwrap().contains("no tiene capas"));
+                assert!(app.ai.retry.is_none());
+            }
+        }
+        let (_, choice) = app.ai.choice.take().unwrap();
+        assert_eq!(choice.pages, 2);
+        let config = Source {
+            page: 1,
+            die: choice.die,
+            names: choice.names,
+            ..Default::default()
+        };
+        let Output::Ready(data) = illustrator::load(&file, Some(&config), 640).unwrap() else {
+            panic!()
+        };
+        app.import_ai(&ctx, *data);
+        assert_eq!(app.ai_layers_label(), "Capas PDF");
+        assert_eq!(app.cached_mesh_3d.folded_count, 2);
+        assert_eq!(
+            app.artwork
+                .as_ref()
+                .unwrap()
+                .photo
+                .as_ref()
+                .unwrap()
+                .sample_world(Vec2::ZERO),
+            Some([0, 255, 0, 255])
+        );
+        let json = serde_json::to_vec(&app.project()).unwrap();
+        app.restore_project(&ctx, serde_json::from_slice(&json).unwrap());
+        assert_eq!(app.ai_layers_label(), "Capas PDF");
+        let mut src = app.ai_source().unwrap().clone();
+        assert_eq!(src.page, 1);
+        src.visible.fill(false);
+        let Output::Ready(data) = illustrator::load(&file, Some(&src), 640).unwrap() else {
+            panic!()
+        };
+        assert!(data.image.pixels().all(|p| p[3] == 0));
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(flat).unwrap();
+    }
 
     #[test]
     fn layered_ai_roundtrip_keeps_cad_registered_with_texture_and_mesh() {

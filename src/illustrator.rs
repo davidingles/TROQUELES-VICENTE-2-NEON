@@ -1,4 +1,4 @@
-//! Import the layered PDF representation embedded in an Illustrator file.
+//! Import layered PDFs and the PDF representation embedded in Illustrator files.
 //! Rasterize only the artwork. Geometry and all 3D operations remain in the CAD engine.
 use crate::model::{BezierNode, BezierPath, Document, StrokeKind, Vec2};
 use crate::{geometry, planar};
@@ -15,6 +15,8 @@ pub struct Source {
     pub visible: Vec<bool>,
     pub die: usize,
     pub page: usize,
+    #[serde(default)]
+    pub pdf: bool,
     pub geometry: String,
     pub artwork: String,
     pub native: bool,
@@ -189,7 +191,7 @@ impl Data {
                     }
                     count += sample.len() - 1;
                 }
-                _ => return Err("Curva de Illustrator no válida.".into()),
+                _ => return Err("Curva vectorial no válida.".into()),
             }
             if count > 25000 {
                 return Err(
@@ -261,7 +263,7 @@ pub fn load(path: &Path, config: Option<&Source>, limit: usize) -> Result<Output
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Para abrir AI se necesita Python 3 con PyMuPDF. {e}"))?;
+        .map_err(|e| format!("Para abrir AI o PDF se necesita Python 3 con PyMuPDF. {e}"))?;
     let bridge = config
         .filter(|c| c.native)
         .map(|_| include_str!("illustrator_bridge.jsx"));
@@ -270,27 +272,30 @@ pub fn load(path: &Path, config: Option<&Source>, limit: usize) -> Result<Output
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     if !output.status.success() {
         let reason = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("No se pudo importar el AI. {}", reason.trim()));
+        return Err(format!("No se pudo importar el archivo. {}", reason.trim()));
     }
     sent.map_err(|e| e.to_string())?;
     let mut parts = output.stdout.splitn(2, |b| *b == b'\n');
     let header = parts.next().unwrap_or_default();
     let png = parts
         .next()
-        .ok_or("El lector de Illustrator no devolvió datos.")?;
+        .ok_or("El lector de capas no devolvió datos.")?;
     if png.is_empty() {
         return serde_json::from_slice(header)
             .map(Output::Choose)
             .map_err(|e| e.to_string());
     }
     let mut data: Data =
-        serde_json::from_slice(header).map_err(|e| format!("Datos AI incorrectos. {e}"))?;
+        serde_json::from_slice(header).map_err(|e| format!("Datos de capas incorrectos. {e}"))?;
+    data.source.pdf = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
     data.source.path = path.to_owned();
     let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .map_err(|e| format!("Error de textura AI. {e}"))?
+        .map_err(|e| format!("Error de textura. {e}"))?
         .into_rgba8();
     if image.width().max(image.height()) as usize > side {
-        return Err("La textura del AI supera el límite de la tarjeta gráfica.".into());
+        return Err("La textura supera el límite de la tarjeta gráfica.".into());
     }
     Ok(Output::Ready(Box::new(data.convert(image)?)))
 }

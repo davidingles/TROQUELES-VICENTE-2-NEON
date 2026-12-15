@@ -8,7 +8,7 @@ Abre **troqueles-vicente-2.exe**. Necesitas un controlador gráfico compatible c
 
 | Acción | Teclas |
 | --- | --- |
-| Abrir AI, SVG, DXF o proyecto JSON | Ctrl+O |
+| Abrir AI, PDF, SVG, DXF o proyecto JSON | Ctrl+O |
 | Guardar proyecto editable, con diálogo de destino | Ctrl+S |
 | Seleccionar, mover, acotar | S, G, M |
 | Línea, lápiz, texto | L, N, A |
@@ -19,6 +19,10 @@ Abre **troqueles-vicente-2.exe**. Necesitas un controlador gráfico compatible c
 | Recortar, intersección, extender | T, I, F |
 | Espejo, matriz, encuadrar todo | O, R, Q |
 | Deshacer y rehacer | Ctrl+Z, Ctrl+Y |
+
+## PDF con capas
+
+Abre el **.pdf** con **Ctrl+O** y elige la página si hay varias. Se usa el mismo lector local y las mismas reglas de corte, hendido y textura que para Illustrator. **Capas PDF** permite cambiar qué capas se imprimen y actualizar la gráfica desde el original. Guarda en **.tv2.json** para conservar el proyecto. El lector requiere Python 3 con PyMuPDF. Si el PDF está aplanado o escaneado, vuelve a exportarlo desde el diseño original conservando la capa vectorial del troquel separada de la gráfica.
 
 ## Adobe Illustrator
 
