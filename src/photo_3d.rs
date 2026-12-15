@@ -361,7 +361,7 @@ impl PhotoRenderer3D {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: 8,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
 
@@ -743,15 +743,32 @@ impl PhotoRenderer3D {
                 && art.height > 0
                 && art.pixels.len() >= (art.width as usize) * (art.height as usize) * 4
             {
-                upload_rgba_texture(
-                    device,
-                    queue,
-                    "artwork_live",
-                    art.pixels,
-                    art.width,
-                    art.height,
-                    true,
-                )
+                let max_dim = device.limits().max_texture_dimension_2d.max(2048);
+                if art.width > max_dim || art.height > max_dim {
+                    if let Some(rgba) = image::RgbaImage::from_raw(
+                        art.width,
+                        art.height,
+                        art.pixels[..(art.width as usize) * (art.height as usize) * 4].to_vec(),
+                    ) {
+                        let resized = image::DynamicImage::ImageRgba8(rgba)
+                            .resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+                            .into_rgba8();
+                        let (rw, rh) = (resized.width(), resized.height());
+                        upload_rgba_texture(device, queue, "artwork_live", resized.as_raw(), rw, rh, true)
+                    } else {
+                        upload_rgba_texture(device, queue, "artwork_empty", &[0, 0, 0, 0], 1, 1, false)
+                    }
+                } else {
+                    upload_rgba_texture(
+                        device,
+                        queue,
+                        "artwork_live",
+                        art.pixels,
+                        art.width,
+                        art.height,
+                        true,
+                    )
+                }
             } else {
                 upload_rgba_texture(device, queue, "artwork_empty", &[0, 0, 0, 0], 1, 1, false)
             }
@@ -1425,7 +1442,7 @@ fn upload_rgba_texture(
     let h = height.max(1);
     let max_dim = w.max(h);
     let mip_count = if generate_mips && max_dim > 1 {
-        (32 - max_dim.leading_zeros()).min(10)
+        (32 - max_dim.leading_zeros()).min(14)
     } else {
         1
     };
@@ -1974,7 +1991,6 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     let tile_uv = in.board_uv / 92.0;
     let fine_uv = in.board_uv / 31.0;
     let e_uv = vec2<f32>(in.uv.x, clamp(in.uv.y, 0.02, 0.98));
-    let art_uv_clamped = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
     let s_kraft_ext_m = textureSample(tex_kraft_ext, samp_repeat, tile_uv).rgb;
     let s_kraft_ext_f = textureSample(tex_kraft_ext, samp_repeat, fine_uv * 1.43 + vec2<f32>(0.19, 0.41)).rgb;
@@ -1984,7 +2000,7 @@ fn fs_box(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) 
     let s_white_f     = textureSample(tex_white, samp_repeat, fine_uv * 1.37 + vec2<f32>(0.31, 0.17)).rgb;
     let s_edge_s      = textureSample(tex_edge_single, samp_edge, e_uv);
     let s_edge_d      = textureSample(tex_edge_double, samp_edge, e_uv);
-    let s_art         = textureSample(tex_artwork, samp_clamp, art_uv_clamped);
+    let s_art         = textureSample(tex_artwork, samp_clamp, in.uv);
 
     var albedo = vec3<f32>(0.5);
     var roughness = 0.84;

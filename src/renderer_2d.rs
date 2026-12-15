@@ -574,16 +574,34 @@ impl PhotoLayer {
         if self.flip_y {
             v = 1.0 - v;
         }
-        let sx = ((u * (self.orig_w as f64)).floor() as usize).min(self.orig_w - 1);
-        let sy = ((v * (self.orig_h as f64)).floor() as usize).min(self.orig_h - 1);
-        let off = (sy * self.orig_w + sx) * 4;
-        if off + 4 <= self.raw_rgba.len() {
-            Some([
-                self.raw_rgba[off],
-                self.raw_rgba[off + 1],
-                self.raw_rgba[off + 2],
-                self.raw_rgba[off + 3],
-            ])
+        // Smooth bilinear interpolation so rotated/scaled composited textures never suffer
+        // stair-stepped nearest-neighbor aliasing.
+        let fx = (u * (self.orig_w as f64) - 0.5).clamp(0.0, (self.orig_w - 1) as f64);
+        let fy = (v * (self.orig_h as f64) - 0.5).clamp(0.0, (self.orig_h - 1) as f64);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.orig_w - 1);
+        let y1 = (y0 + 1).min(self.orig_h - 1);
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        let i00 = (y0 * self.orig_w + x0) * 4;
+        let i10 = (y0 * self.orig_w + x1) * 4;
+        let i01 = (y1 * self.orig_w + x0) * 4;
+        let i11 = (y1 * self.orig_w + x1) * 4;
+        if i11 + 4 <= self.raw_rgba.len() {
+            let blend = |c: usize| -> u8 {
+                (self.raw_rgba[i00 + c] as f64 * w00
+                    + self.raw_rgba[i10 + c] as f64 * w10
+                    + self.raw_rgba[i01 + c] as f64 * w01
+                    + self.raw_rgba[i11 + c] as f64 * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Some([blend(0), blend(1), blend(2), blend(3)])
         } else {
             None
         }
@@ -770,10 +788,131 @@ impl ArtworkOverlay {
         self.recomposite_pixels(planar);
     }
 
-    /// Uploads current `self.pixels` to the GPU texture handle.
+    /// True when the artwork consists solely of an unmodified photo layer (no board fill, no drawn
+    /// items), allowing the 3D renderer to sample `photo.raw_rgba` directly at 100% native 2D
+    /// resolution with zero downsampling or resampling loss.
+    pub fn uses_direct_photo_3d(&self) -> bool {
+        self.board_fill.is_none()
+            && self.items.is_empty()
+            && self.photo.as_ref().is_some_and(|p| {
+                p.orig_w > 0
+                    && p.orig_h > 0
+                    && p.raw_rgba.len() >= p.orig_w * p.orig_h * 4
+                    && p.width_mm > 1e-6
+                    && p.height_mm > 1e-6
+            })
+    }
+
+    /// Returns the world-space UV transform used by the 3D mesh for exterior artwork mapping.
+    /// In direct-photo mode this uses the photo layer's exact placement so 3D matches 2D 1:1.
+    pub fn effective_3d_transform(&self) -> crate::fold_3d::ArtworkTransform {
+        if self.uses_direct_photo_3d() {
+            if let Some(ref p) = self.photo {
+                return crate::fold_3d::ArtworkTransform {
+                    center: p.center,
+                    width_mm: p.width_mm,
+                    height_mm: p.height_mm,
+                    rotation_deg: p.rotation_deg,
+                    flip_x: p.flip_x,
+                    flip_y: p.flip_y,
+                };
+            }
+        }
+        crate::fold_3d::ArtworkTransform {
+            center: self.center,
+            width_mm: self.width_mm,
+            height_mm: self.height_mm,
+            rotation_deg: self.rotation_deg,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+        }
+    }
+
+    /// Returns `(rgba_pixels, width, height)` for 3D rendering: native full-resolution photo pixels
+    /// in direct-photo mode, or the high-resolution composite buffer when fill/drawings are present.
+    pub fn effective_3d_rgba(&self) -> (&[u8], usize, usize) {
+        if self.uses_direct_photo_3d() {
+            if let Some(ref p) = self.photo {
+                return (&p.raw_rgba, p.orig_w, p.orig_h);
+            }
+        }
+        (&self.pixels, self.tex_w, self.tex_h)
+    }
+
+    /// Returns the `egui::TextureId` corresponding to `effective_3d_rgba()`.
+    pub fn effective_3d_texture_id(&self) -> egui::TextureId {
+        if self.uses_direct_photo_3d() {
+            if let Some(ref p) = self.photo {
+                return p.texture.id();
+            }
+        }
+        self.texture.id()
+    }
+
+    /// Upgrades the composite RGBA canvas resolution to match the underlying photo's pixel density
+    /// (up to 4096 px per side, 64 MB max) so composited layers (fill + photo + drawings) stay crisp
+    /// in 3D instead of being downscaled to 1024 px.
+    fn ensure_composite_resolution(&mut self) {
+        let Some(ref photo) = self.photo else {
+            return;
+        };
+        if photo.orig_w == 0
+            || photo.orig_h == 0
+            || photo.width_mm <= 1e-6
+            || photo.height_mm <= 1e-6
+            || self.width_mm <= 1e-6
+            || self.height_mm <= 1e-6
+        {
+            return;
+        }
+        let px_per_mm_x = photo.orig_w as f64 / photo.width_mm;
+        let px_per_mm_y = photo.orig_h as f64 / photo.height_mm;
+        let mut inner_w = (self.width_mm * px_per_mm_x).round().max(256.0);
+        let mut inner_h = (self.height_mm * px_per_mm_y).round().max(256.0);
+        let max_side = 4094.0_f64;
+        let long_side = inner_w.max(inner_h);
+        if long_side > max_side {
+            let s = max_side / long_side;
+            inner_w = (inner_w * s).round().max(256.0);
+            inner_h = (inner_h * s).round().max(256.0);
+        }
+        // Keep RGBA buffer within 64 MB (16M pixels) for snappy interactive editing & undo
+        const MAX_PIXELS: f64 = 16_000_000.0;
+        let area = inner_w * inner_h;
+        if area > MAX_PIXELS {
+            let s = (MAX_PIXELS / area).sqrt();
+            inner_w = (inner_w * s).round().max(256.0);
+            inner_h = (inner_h * s).round().max(256.0);
+        }
+        let target_w = inner_w as usize + 2;
+        let target_h = inner_h as usize + 2;
+        if target_w > self.tex_w || target_h > self.tex_h {
+            self.tex_w = target_w.max(self.tex_w);
+            self.tex_h = target_h.max(self.tex_h);
+            let bytes = self.tex_w * self.tex_h * 4;
+            self.pixels.resize(bytes, 0);
+            self.base_pixels.resize(bytes, 0);
+        }
+    }
+
+    /// Uploads current `self.pixels` to the egui texture handle (safe on 2048px-limited backends;
+    /// `PhotoRenderer3D` and GLB export always read full-resolution `self.pixels` / `photo.raw_rgba`).
     pub fn upload_pixels(&mut self) {
-        let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
-        self.texture.set(color_img, egui::TextureOptions::LINEAR);
+        if self.tex_w <= 2048 && self.tex_h <= 2048 {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([self.tex_w, self.tex_h], &self.pixels);
+            self.texture.set(color_img, egui::TextureOptions::LINEAR);
+        } else if let Some(img) = image::RgbaImage::from_raw(
+            self.tex_w as u32,
+            self.tex_h as u32,
+            self.pixels.clone(),
+        ) {
+            let resized = image::DynamicImage::ImageRgba8(img)
+                .resize(2048, 2048, image::imageops::FilterType::Triangle)
+                .into_rgba8();
+            let (rw, rh) = (resized.width() as usize, resized.height() as usize);
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([rw, rh], resized.as_raw());
+            self.texture.set(color_img, egui::TextureOptions::LINEAR);
+        }
         self.pixel_rev = self.pixel_rev.wrapping_add(1);
     }
 
@@ -782,6 +921,13 @@ impl ArtworkOverlay {
     /// 2) `photo_layer` (loaded image placed UNDERNEATH all drawn items)
     /// 3) `items` (independent movable strokes, ovals, rects, arrows, texts)
     pub fn recomposite_pixels(&mut self, planar: &PlanarGraph) {
+        if self.uses_direct_photo_3d() {
+            // Live 3D samples `photo.raw_rgba` directly at 100% native resolution; skip CPU
+            // resampling until a board fill or drawn paint item actually requires compositing.
+            self.pixel_rev = self.pixel_rev.wrapping_add(1);
+            return;
+        }
+        self.ensure_composite_resolution();
         if self.tex_w < 3 || self.tex_h < 3 {
             return;
         }
@@ -3344,5 +3490,113 @@ mod tests {
         let (_, sw, sh) = scaled.unrotated_bounds();
         assert!((sw - 80.0).abs() < 1e-6 && (sh - 40.0).abs() < 1e-6);
         assert!((scaled.rotation_deg - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_photo_3d_preserves_full_2d_resolution_and_bilinear_sampling() {
+        let ctx = egui::Context::default();
+
+        // 1. Bilinear sampling check on a 2x1 black-to-white texture
+        let raw_2x1 = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        let tex_2x1 = ctx.load_texture(
+            "t2x1",
+            egui::ColorImage::from_rgba_unmultiplied([2, 1], &raw_2x1),
+            egui::TextureOptions::LINEAR,
+        );
+        let photo_2x1 = PhotoLayer {
+            texture: tex_2x1,
+            orig_w: 2,
+            orig_h: 1,
+            raw_rgba: raw_2x1.into(),
+            center: Vec2::ZERO,
+            width_mm: 100.0,
+            height_mm: 50.0,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+            name: "t2x1".into(),
+        };
+        let mid = photo_2x1.sample_world(Vec2::ZERO).expect("center sample");
+        assert!(
+            (mid[0] as i32 - 128).abs() <= 1,
+            "Expected smooth bilinear midpoint (~128), got {}",
+            mid[0]
+        );
+
+        // 2. High-res photo (3345x1423) placed inside ArtworkOverlay:
+        //    In direct-photo mode, 3D MUST receive exact native 3345x1423 pixels & photo transform!
+        let (pw, ph) = (3345usize, 1423usize);
+        let hi_rgba = vec![200u8; pw * ph * 4];
+        let hi_tex = ctx.load_texture(
+            "hi_photo",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[200, 200, 200, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let photo = PhotoLayer {
+            texture: hi_tex,
+            orig_w: pw,
+            orig_h: ph,
+            raw_rgba: hi_rgba.into(),
+            center: Vec2::new(120.0, 45.0),
+            width_mm: 1128.2,
+            height_mm: 480.0,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+            name: "detergente.jpg".into(),
+        };
+        let base_tex = ctx.load_texture(
+            "art_base",
+            egui::ColorImage::from_rgba_unmultiplied([4, 4], &[0u8; 64]),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut art = ArtworkOverlay {
+            texture: base_tex,
+            tex_w: 1026,
+            tex_h: 438,
+            pixels: vec![0u8; 1026 * 438 * 4],
+            base_pixels: vec![0u8; 1026 * 438 * 4],
+            board_fill: None,
+            photo: Some(photo),
+            items: Vec::new(),
+            center: Vec2::new(120.0, 45.0),
+            width_mm: 1128.2,
+            height_mm: 480.0,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+            multiply: false,
+            opacity: 1.0,
+            visible: true,
+            name: "detergente.jpg".into(),
+            pixel_rev: 1,
+        };
+
+        assert!(art.uses_direct_photo_3d());
+        let (rgba_3d, w_3d, h_3d) = art.effective_3d_rgba();
+        assert_eq!((w_3d, h_3d), (3345, 1423));
+        assert_eq!(rgba_3d.len(), 3345 * 1423 * 4);
+        let xf_3d = art.effective_3d_transform();
+        assert!((xf_3d.width_mm - 1128.2).abs() < 1e-6);
+
+        // 3. When a drawn item is added, composite mode upgrades canvas resolution to match photo!
+        art.items.push(PaintItem {
+            kind: PaintItemKind::Rect {
+                p1: Vec2::new(0.0, 0.0),
+                p2: Vec2::new(50.0, 50.0),
+                stroke_mm: 2.0,
+                filled: false,
+            },
+            rgba: [255, 0, 0, 255],
+            rotation_deg: 0.0,
+        });
+        assert!(!art.uses_direct_photo_3d());
+        art.ensure_composite_resolution();
+        assert!(
+            art.tex_w >= 3345 && art.tex_h >= 1423,
+            "Composite canvas must upgrade to full photo resolution, got {}x{}",
+            art.tex_w,
+            art.tex_h
+        );
     }
 }

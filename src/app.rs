@@ -327,7 +327,6 @@ impl Tool {
             Tool::Move => Some("G"),
             Tool::Dimension => Some("M"),
             Tool::Line => Some("L"),
-            Tool::Pen => Some("P"),
             Tool::Pencil => Some("N"),
             Tool::Rect => Some("C"),
             Tool::Mirror => Some("O"),
@@ -409,13 +408,13 @@ impl Tool {
 
     pub fn shortcut_hint(self) -> &'static str {
         match self {
-            Tool::Select => "Seleccionar (V · clic en vértice de línea seleccionada para moverlo)",
+            Tool::Select => "Seleccionar (V · clic o cuadro para añadir · Espacio para alternar con deseleccionar)",
             Tool::Move => "Mover (G)",
             Tool::Stretch => "Desplazar (Shift+M)",
             Tool::Dimension => "Acotar (M)",
-            Tool::Line => "Línea (L · L×2: curvar · L→P: perpendicular)",
-            Tool::Perpendicular => "Perpendicular (L→P · selecciona una línea base)",
-            Tool::Pen => "Pluma (P)",
+            Tool::Line => "Línea (L · L×2: curvar · L → Mayús+P: perpendicular)",
+            Tool::Perpendicular => "Perpendicular (L → Mayús+P · selecciona una línea base)",
+            Tool::Pen => "Pluma",
             Tool::Pencil => "Lápiz (N · N×2: suavizar spline · N×3: cerrar)",
             Tool::Rect => "Formas (C): Rectángulo → Círculo → Triángulo → Estrella",
             Tool::Circle => "Círculo (C×2)",
@@ -764,6 +763,8 @@ pub struct CadApp {
     pub last_tool: Option<Tool>,
     pub draft: Option<Draft>,
     pub selected: HashSet<u64>,
+    deselect_mode: bool,
+    previous_pointer: Option<Pos2>,
     pub last_anchor: Option<u64>,
     pub active_kind: StrokeKind,
     pub active_rgb: [u8; 3],
@@ -1021,6 +1022,8 @@ impl Default for CadApp {
             last_tool: Some(Tool::Line),
             draft: None,
             selected: HashSet::new(),
+            deselect_mode: false,
+            previous_pointer: None,
             last_anchor: None,
             active_kind: StrokeKind::Cut,
             active_rgb: StrokeKind::Cut.default_rgb(),
@@ -1309,6 +1312,7 @@ impl CadApp {
         if next != Tool::Select {
             self.last_tool = Some(next);
         }
+        self.deselect_mode = false;
         self.tool = next;
         self.draft = None;
         self.last_smart_guides = SmartGuidesResult::default();
@@ -1430,7 +1434,7 @@ impl CadApp {
 
     #[inline]
     fn live_corners_active(&self) -> bool {
-        self.tool.uses_live_corners() && !self.any_face_pick_active()
+        !self.deselect_mode && self.tool.uses_live_corners() && !self.any_face_pick_active()
     }
 
     fn current_stroke_color(&self) -> Option<[u8; 3]> {
@@ -3244,7 +3248,22 @@ impl CadApp {
         })
     }
 
+    fn center_view_at(&mut self, pointer: Pos2) {
+        if self.view_mode != ViewMode::Mode2D
+            && self.cam_3d.last_viewport_rect.is_some_and(|r| r.contains(pointer))
+        {
+            self.cam_3d.center_at_screen_pos(pointer, &self.cached_mesh_3d);
+        } else if self.view_mode != ViewMode::Mode3D {
+            if let Some(rect) = self.last_canvas_rect.filter(|r| r.contains(pointer)) {
+                self.cam.center = self.cam.screen_to_world(rect, pointer);
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // The pointer can move again between key-down and the end of this frame.
+        let mut pointer = self.previous_pointer;
+        self.previous_pointer = ctx.input(|i| i.pointer.hover_pos());
         if ctx.memory(|m| m.any_popup_open()) {
             return;
         }
@@ -3332,8 +3351,22 @@ impl CadApp {
             return;
         }
 
+        let shortcut = ctx.input(|i| {
+            for event in &i.events {
+                match *event {
+                    egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => pointer = Some(pos),
+                    egui::Event::PointerGone => pointer = None,
+                    egui::Event::Key {
+                        key: key @ (Key::Space | Key::P), pressed: true, repeat: false, modifiers, ..
+                    } if !modifiers.alt => return Some((key, modifiers.ctrl || modifiers.command, modifiers.shift)),
+                    _ => {}
+                }
+            }
+            None
+        });
+
         // Ctrl + Space: cambiar de cuadrante cartesiano sobre el punto (antes o después de pegar)
-        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::Space)) {
+        if matches!(shortcut, Some((Key::Space, true, _))) {
             if let Some(Draft::ClipboardPaste { quadrant }) = &mut self.draft {
                 *quadrant = (*quadrant + 1) % 4;
                 let q = *quadrant;
@@ -3348,7 +3381,7 @@ impl CadApp {
         }
 
         // Ctrl + P: Imprimir
-        if ctrl && !alt && ctx.input(|i| i.key_pressed(Key::P)) {
+        if matches!(shortcut, Some((Key::P, true, _))) {
             self.print_document();
             return;
         }
@@ -3409,6 +3442,7 @@ impl CadApp {
                     "Ctrl+Shift+S: Copiar desactivado.".into()
                 };
             } else if let Some(rep) = self.last_parallel_repeat.clone() {
+                self.deselect_mode = false;
                 self.tool = Tool::Move;
                 self.move_copy = true;
                 self.move_repeat_armed = true;
@@ -3456,6 +3490,7 @@ impl CadApp {
             self.live_corner_drag = None;
             self.selected_live_corners.clear();
             self.live_corner_input.clear();
+            self.deselect_mode = false;
             self.tool = Tool::Select;
             self.status = "Herramienta soltada (Seleccionar).".into();
             return;
@@ -3573,8 +3608,7 @@ impl CadApp {
             return;
         }
 
-        // Spacebar: toggle Guide H/V, toggle Mirror V/H, cycle Tangent mode, release active tool, or recall last tool
-        if ctx.input(|i| i.key_pressed(Key::Space)) {
+        if matches!(shortcut, Some((Key::Space, false, _))) {
             match self.tool {
                 Tool::Guide => {
                     self.guide_horizontal = !self.guide_horizontal;
@@ -3605,11 +3639,13 @@ impl CadApp {
                         TangentMode::LineOrMove => "Tangente: Línea / Mover tangente (dibuja o mueve líneas/grupos/círculos con imán tangencial).".into(),
                     };
                 }
-                Tool::Select => {
-                    if let Some(prev) = self.last_tool {
-                        self.set_tool(prev);
-                        self.status = format!("Herramienta recuperada: {}.", prev.label());
-                    }
+                Tool::Select | Tool::Align | Tool::Transform | Tool::Palletize => {
+                    self.deselect_mode = !self.deselect_mode;
+                    self.status = if self.deselect_mode {
+                        "Deseleccionar con clic o cuadro · Espacio para volver a añadir.".into()
+                    } else {
+                        "Añadir con clic o cuadro · Espacio para deseleccionar.".into()
+                    };
                 }
                 _ => {
                     self.draft = None;
@@ -4098,8 +4134,8 @@ impl CadApp {
             }
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::P)) {
-            if self.tool == Tool::Line {
+        if let Some((Key::P, false, with_shift)) = shortcut {
+            if with_shift && self.tool == Tool::Line {
                 self.set_tool(Tool::Perpendicular);
                 if let Some((base_seg_id, origin, normal)) = self.nearest_segment_foot(self.last_world_mouse) {
                     self.draft = Some(Draft::PerpendicularLine {
@@ -4108,14 +4144,17 @@ impl CadApp {
                         normal,
                     });
                     self.line_use_len = false;
-                    self.status = "Perpendicular (L→P): dibuja en perpendicular desde el vector más cercano · Clic izq. o escribe longitud + Enter.".into();
+                    self.status = "Perpendicular (L → Mayús+P): dibuja en perpendicular desde el vector más cercano · Clic izq. o escribe longitud + Enter.".into();
                 } else {
-                    self.status = "Perpendicular (L→P): selecciona la línea base de la que quieres sacar la perpendicular.".into();
+                    self.status = "Perpendicular (L → Mayús+P): selecciona la línea base de la que quieres sacar la perpendicular.".into();
                 }
                 return;
             }
-            self.set_tool(Tool::Pen);
-            self.status = "Pluma (P) activa: clic = esquina · clic + arrastrar = manejadores Bézier.".into();
+            if !with_shift {
+                if let Some(pos) = pointer {
+                    self.center_view_at(pos);
+                }
+            }
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::K)) && !self.fold_tracks.is_empty() {
@@ -9122,6 +9161,7 @@ impl CadApp {
     }
 
     fn reset_document_state(&mut self) {
+        self.deselect_mode = false;
         self.spatial = SpatialIndex::default();
         self.planar = PlanarGraph::default();
         self.mesh_3d_key = u64::MAX;
@@ -11130,14 +11170,7 @@ public class MapiHelper {{\n\
         };
         let base_angles = self.resolve_base_fold_angles();
         let max_caps = self.resolve_max_caps();
-        let artwork_xf = self.artwork.as_ref().map(|a| fold_3d::ArtworkTransform {
-            center: a.center,
-            width_mm: a.width_mm,
-            height_mm: a.height_mm,
-            rotation_deg: a.rotation_deg,
-            flip_x: a.flip_x,
-            flip_y: a.flip_y,
-        });
+        let artwork_xf = self.artwork.as_ref().map(|a| a.effective_3d_transform());
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.planar.revision.hash(&mut hasher);
@@ -11257,19 +11290,46 @@ public class MapiHelper {{\n\
         };
         let base_angles = self.resolve_base_fold_angles();
         let max_caps = self.resolve_max_caps();
-        let artwork_xf = self.artwork.as_ref().map(|a| fold_3d::ArtworkTransform {
-            center: a.center,
-            width_mm: a.width_mm,
-            height_mm: a.height_mm,
-            rotation_deg: a.rotation_deg,
-            flip_x: a.flip_x,
-            flip_y: a.flip_y,
-        });
-        let artwork_img = self.artwork.as_ref().map(|a| fold_3d::GlbArtworkInput {
-            width: a.tex_w,
-            height: a.tex_h,
-            rgba: &a.pixels,
-            multiply: a.multiply,
+        let mut padded_direct_rgba: Vec<u8> = Vec::new();
+        let (artwork_xf, artwork_img_meta) = match self.artwork.as_ref() {
+            Some(a) if a.uses_direct_photo_3d() => {
+                let (raw, ow, oh) = a.effective_3d_rgba();
+                let pad_w = ow + 2;
+                let pad_h = oh + 2;
+                padded_direct_rgba.resize(pad_w * pad_h * 4, 0);
+                for y in 0..oh {
+                    let src_off = y * ow * 4;
+                    let dst_off = ((y + 1) * pad_w + 1) * 4;
+                    padded_direct_rgba[dst_off..dst_off + ow * 4]
+                        .copy_from_slice(&raw[src_off..src_off + ow * 4]);
+                }
+                let mut xf = a.effective_3d_transform();
+                xf.width_mm *= (pad_w as f64) / (ow.max(1) as f64);
+                xf.height_mm *= (pad_h as f64) / (oh.max(1) as f64);
+                (Some(xf), Some((pad_w, pad_h, a.multiply, true)))
+            }
+            Some(a) => (
+                Some(a.effective_3d_transform()),
+                Some((a.tex_w, a.tex_h, a.multiply, false)),
+            ),
+            None => (None, None),
+        };
+        let artwork_img = artwork_img_meta.and_then(|(w, h, multiply, use_padded)| {
+            if use_padded {
+                Some(fold_3d::GlbArtworkInput {
+                    width: w,
+                    height: h,
+                    rgba: &padded_direct_rgba,
+                    multiply,
+                })
+            } else {
+                self.artwork.as_ref().map(|a| fold_3d::GlbArtworkInput {
+                    width: w,
+                    height: h,
+                    rgba: &a.pixels,
+                    multiply,
+                })
+            }
         });
         let final_prog = if !kf_specs.is_empty() {
             2.0
@@ -11428,6 +11488,25 @@ public class MapiHelper {{\n\
         use std::hash::{Hash, Hasher};
         let a = artwork?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        if a.uses_direct_photo_3d() {
+            if let Some(ref photo) = a.photo {
+                1u8.hash(&mut h);
+                photo.texture.id().hash(&mut h);
+                photo.orig_w.hash(&mut h);
+                photo.orig_h.hash(&mut h);
+                (photo.raw_rgba.as_ptr() as usize).hash(&mut h);
+                photo.raw_rgba.len().hash(&mut h);
+                return Some(PhotoArtworkRef {
+                    pixels: &photo.raw_rgba,
+                    width: photo.orig_w as u32,
+                    height: photo.orig_h as u32,
+                    multiply: a.multiply,
+                    opacity: 1.0,
+                    signature: h.finish().max(1),
+                });
+            }
+        }
+        0u8.hash(&mut h);
         a.texture.id().hash(&mut h);
         a.tex_w.hash(&mut h);
         a.tex_h.hash(&mut h);
@@ -11729,10 +11808,22 @@ public class MapiHelper {{\n\
             (self.cam.center, 300.0, 200.0)
         };
         let aspect = (w_mm / h_mm).clamp(0.25, 4.0);
+        let max_inner = ctx
+            .input(|i| i.max_texture_side)
+            .saturating_sub(2)
+            .min(2046)
+            .max(256);
+        let max_inner_f = max_inner as f64;
         let (inner_w, inner_h) = if aspect >= 1.0 {
-            (1024usize, ((1024.0 / aspect).round() as usize).clamp(256, 1024))
+            (
+                max_inner,
+                ((max_inner_f / aspect).round() as usize).clamp(256, max_inner),
+            )
         } else {
-            (((1024.0 * aspect).round() as usize).clamp(256, 1024), 1024usize)
+            (
+                ((max_inner_f * aspect).round() as usize).clamp(256, max_inner),
+                max_inner,
+            )
         };
         let pad_w = inner_w + 2;
         let pad_h = inner_h + 2;
@@ -13362,14 +13453,14 @@ public class MapiHelper {{\n\
                         let shortcuts: [(&str, &str); 24] = [
                             ("Ctrl+S / Ctrl+O", "Guardar proyecto editable / Abrir diseño"),
                             ("F1 / Tab / Enter", "Editar Ancho, Largo y Alto paramétricos arriba a la izq. (selecciona todo el texto)"),
-                            ("S", "Seleccionar · Tab alterna Azul (Corte) / Rojo (Hendido) · Ctrl+A selecciona todo"),
+                            ("V / Espacio", "Seleccionar · Clic o cuadro para añadir · Espacio alterna añadir y quitar · Ctrl+A selecciona todo"),
                             ("G", "Mover · G×2 estirar extremo · G×3 prolongar · AltGr+G mover cota · Ctrl+Shift+S copias"),
                             ("Shift + M", "Desplazar / Estirar por ventana (Stretch) manteniendo fijos los extremos externos"),
                             ("M", "Acotar (cicla Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo)"),
                             ("Shift + N", "Mover el número/etiqueta de la cota más cercana"),
                             ("A", "Texto (clic para añadir o editar un texto existente)"),
-                            ("L", "Línea · L×2 curvar con manejadores · L→P perpendicular · Shift/rueda ortogonal"),
-                            ("P", "Pluma Bézier (Ctrl/Alt manejador individual) / Contorno paralelo"),
+                            ("L", "Línea · L×2 curvar con manejadores · L → Mayús+P perpendicular · Shift/rueda ortogonal"),
+                            ("P", "Centrar la vista 2D o 3D en el puntero sin cambiar el zoom"),
                             ("N", "Lápiz a mano alzada · N×2 suavizar a spline · N×3 cerrar trazado"),
                             ("C", "Formas: Rectángulo → C×2 Círculo → C×3 Triángulo → C×4 Estrella"),
                             ("W", "Mediatriz: W guía → W×2 corte azul → W×3 hendido rojo"),
@@ -15290,7 +15381,8 @@ impl eframe::App for CadApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let hint = match self.tool {
-                        Tool::Select => "Seleccionar (V): clic en trazo · Clic en vértice de línea seleccionada: mover extremo (imán vértice · Ctrl: libre) · Shift: añadir · Ctrl: deseleccionar · Tab: Azul/Rojo · D: borrar.",
+                        _ if self.deselect_mode => "DESELECCIONAR · Clic o cuadro para quitar · Espacio para volver a añadir · P para centrar la vista en el puntero",
+                        Tool::Select => "Seleccionar (V) · Clic o cuadro para añadir · Espacio para deseleccionar · Clic en vértice seleccionado para moverlo · P para centrar la vista · Tab: Azul/Rojo · D: borrar",
                         Tool::Scale => "Escalar (S): clic para escalar por factor · S×2 cerca de una línea: estirar/acortar en su trayectoria (imán a guía inteligente / línea / vértice · Ctrl+clic: posición libre).",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
@@ -15306,11 +15398,11 @@ impl eframe::App for CadApp {
                         Tool::Triangle => "Formas · Triángulo (C×3): 1º clic esquina base, escribe X Y + Enter o 2º clic (Shift: equilátero) · C: Estrella.",
                         Tool::Stretch => "Shift+M: arrastra un rectángulo (los extremos fuera quedan fijos) · Escribe X Y separados por espacio + Enter.",
                         Tool::Zoom => "Zoom: usa el slider abajo para alejar/acercar · Arrastra rectángulo · Clic: acercar · Alt/Shift+clic: alejar · Q: encuadrar todo.",
-                        Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L→P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
-                        Tool::Perpendicular => "Perpendicular (L→P): selecciona la línea base (o usa L→P para salir directo de la más cercana) y dibuja estrictamente a 90° · Escribe cifra + Enter para longitud exacta.",
+                        Tool::Line => "L: clic inicio y fin encadenados · L×2: convertir a spline con manejadores · L → Mayús+P: perpendicular · Clic rueda o Shift: Ortogonal · Escribe cifra + Enter: longitud exacta.",
+                        Tool::Perpendicular => "Perpendicular (L → Mayús+P): selecciona la línea base (o usa L → Mayús+P para salir directo de la más cercana) y dibuja estrictamente a 90° · Escribe cifra + Enter para longitud exacta.",
                         Tool::Pen => "Pluma Bézier: clic = esquina · clic + arrastrar = curva · Ctrl/Alt + arrastrar = manejador individual · Abajo: Hacer rectos / Hacer curvo / Convertir a Spline.",
                         Tool::Pencil => "Lápiz (N): dibuja a mano alzada · 2ª N: suaviza el trazado cercano a spline de Pluma · 3ª N: cierra el trazado · Enter/clic der: confirmar.",
-                        Tool::Parallel => "Contorno (P): clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
+                        Tool::Parallel => "Contorno: clic dentro de una isla/figura cerrada (o en un trazo) · Mueve hacia afuera/adentro y clic o cifra + Enter.",
                         Tool::Mediatriz => "Mediatriz · W: guía · W×2: corte · W×3: hendido rojo · Funciona con paralelas o no paralelas · Si seleccionas 2 líneas antes de pulsar W, ignora las intermedias · Clic izq.: confirmar.",
                         Tool::Mirror => "O / Espacio: alterna Vertical/Horizontal · Teclea cifra: ángulo del eje en grados · Clic: espejar.",
                         Tool::Array => "R: Rotar · R×2: Array (copias) · 1º clic: centro de giro · Rueda: copias · Ctrl: 5° · Shift: 1° · 2º clic o Enter.",
@@ -16204,7 +16296,7 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Line => {
-                            if opt_action_btn(ui, "⊥ Perpendicular (L→P)", Color32::from_rgb(0x08, 0x91, 0xb2)) {
+                            if opt_action_btn(ui, "⊥ Perpendicular (L → Mayús+P)", Color32::from_rgb(0x08, 0x91, 0xb2)) {
                                 self.set_tool(Tool::Perpendicular);
                                 self.status = "Perpendicular: selecciona la línea base de la que quieres sacar la perpendicular.".into();
                             }
@@ -17852,7 +17944,7 @@ impl eframe::App for CadApp {
         } else {
             self.corrugated_edge_single_tex.as_ref().map(|t| t.id())
         };
-        let exterior_tex_3d = self.artwork.as_ref().map(|a| (a.texture.id(), a.multiply));
+        let exterior_tex_3d = self.artwork.as_ref().map(|a| (a.effective_3d_texture_id(), a.multiply));
         let max_anim_prog_3d = self.max_anim_progress();
         let fold_steps_ui_3d = self.build_fold_steps_ui();
         let active_step_idx_3d = self.selected_fold_track;
@@ -18152,6 +18244,7 @@ impl eframe::App for CadApp {
                 };
 
                 let hovered_sel_vertex = if self.tool == Tool::Select
+                    && !self.deselect_mode
                     && self.draft.is_none()
                     && !self.selected.is_empty()
                     && self.mouse_over_canvas
@@ -18481,14 +18574,16 @@ impl eframe::App for CadApp {
                     } else if self.tool != Tool::Select {
                         let prev = self.tool;
                         self.last_tool = Some(prev);
+                        self.deselect_mode = false;
                         self.tool = Tool::Select;
                         self.typed_buf.clear();
         self.star_wheel_accum = 0.0;
                         self.status = format!(
-                            "{} soltada (clic derecho o Espacio para volver a cogerla).",
+                            "{} soltada (clic derecho para volver a cogerla).",
                             prev.label()
                         );
                     } else if let Some(prev) = self.last_tool {
+                        self.deselect_mode = false;
                         self.tool = prev;
                         self.draft = None;
                         self.typed_buf.clear();
@@ -18920,6 +19015,7 @@ impl eframe::App for CadApp {
                 // Tool::Transform interactive bounding-box handles (scale, rotate, move)
                 let mut transform_handle_active = self.transform_drag.is_some();
                 if self.tool == Tool::Transform
+                    && (!self.deselect_mode || self.transform_drag.is_some())
                     && !matches!(
                         self.draft,
                         Some(Draft::RulerGuideDrag { .. } | Draft::ClipboardPickRef { .. } | Draft::ClipboardPaste { .. })
