@@ -502,8 +502,8 @@ fn selection_adds_by_default_and_space_toggles_removal_once_per_press() {
     assert_eq!(app.selected, HashSet::from([a, text, guide]));
     click(&mut app, 25., 60.);
     app.select_in_box(min, max, false);
-    click(&mut app, 1000., 1000.);
-    assert_eq!(app.selected, HashSet::from([a]));
+    click(&mut app, 25., -1000.);
+    assert!(app.selected.is_empty());
 
     let mut release = key_down(Key::Space);
     if let egui::Event::Key { pressed, .. } = &mut release {
@@ -511,9 +511,52 @@ fn selection_adds_by_default_and_space_toggles_removal_once_per_press() {
     }
     shortcut_frame(&mut app, &ctx, vec![release, key_down(Key::Space)]);
     assert!(!app.deselect_mode);
+    click(&mut app, 25., -1000.);
+    assert_eq!(app.selected, HashSet::from([a]));
     click(&mut app, 25., 90.);
-    click(&mut app, 25., 110.);
+    click(&mut app, 1000., 1000.);
     assert_eq!(app.selected, HashSet::from([a, text, guide]));
+}
+
+#[test]
+fn enter_focuses_offset_field_and_applies_decimal_xy_as_one_undo() {
+    let mut app = CadApp::default();
+    let ctx = egui::Context::default();
+    let a = app.doc.add_segment(Vec2::ZERO, Vec2::new(50., 0.), StrokeKind::Cut, None, None).unwrap();
+    let text = app.doc.add_text(Vec2::new(20., 30.), "Caja".into(), 5., [0; 3]);
+    let guide = app.doc.add_guide(GuideOrientation::Vertical(10.));
+    app.doc.add_guide(GuideOrientation::Horizontal(40.));
+    app.selected.extend([a, text, guide]);
+    let frame = |app: &mut CadApp, events| {
+        let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            app.handle_shortcuts(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| app.show_selection_offset(ui));
+        });
+    };
+    let enter = || {
+        let mut up = key_down(Key::Enter);
+        if let egui::Event::Key { pressed, .. } = &mut up { *pressed = false; }
+        vec![key_down(Key::Enter), up]
+    };
+    frame(&mut app, enter());
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::new("selection_offset_xy"))));
+    frame(&mut app, vec![egui::Event::Text("2.125".into())]);
+    frame(&mut app, enter());
+    assert_eq!(app.doc.segments[0].p1, Vec2::ZERO);
+    frame(&mut app, vec![egui::Event::Text(" -3,75".into())]);
+    frame(&mut app, enter());
+    assert!(app.selection_offset_input.is_none());
+    assert_eq!(app.doc.segments[0].p1, Vec2::new(2.125, -3.75));
+    assert_eq!(app.doc.texts[0].pos, Vec2::new(22.125, 26.25));
+    assert_eq!(app.doc.guides[0].orientation, GuideOrientation::Vertical(12.125));
+    assert_eq!(app.doc.guides[1].orientation, GuideOrientation::Horizontal(40.));
+    assert!(app.doc.undo());
+    assert_eq!(app.doc.texts[0].pos, Vec2::new(20., 30.));
+    assert_eq!(app.doc.segments[0].p1, Vec2::ZERO);
+    frame(&mut app, enter());
+    frame(&mut app, vec![key_down(Key::Escape)]);
+    assert!(app.selection_offset_input.is_none());
+    assert_eq!(app.selected.len(), 3);
 }
 
 #[test]

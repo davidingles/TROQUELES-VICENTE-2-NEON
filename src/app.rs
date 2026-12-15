@@ -770,6 +770,7 @@ pub struct CadApp {
     pub active_rgb: [u8; 3],
     pub show_grid: bool,
     pub ortho_mode: bool,
+    selection_offset_input: Option<String>,
     pub stretch_xy_input: String,
     pub stretch_focus_input: bool,
     pub xy_dim_input: String,
@@ -1029,6 +1030,7 @@ impl Default for CadApp {
             active_rgb: StrokeKind::Cut.default_rgb(),
             show_grid: false,
             ortho_mode: false,
+            selection_offset_input: None,
             stretch_xy_input: String::new(),
             stretch_focus_input: false,
             xy_dim_input: String::new(),
@@ -1313,6 +1315,7 @@ impl CadApp {
             self.last_tool = Some(next);
         }
         self.deselect_mode = false;
+        self.selection_offset_input = None;
         self.tool = next;
         self.draft = None;
         self.last_smart_guides = SmartGuidesResult::default();
@@ -3289,7 +3292,7 @@ impl CadApp {
             }
         }
 
-        if ctx.wants_keyboard_input() {
+        if self.selection_offset_input.is_some() || ctx.wants_keyboard_input() {
             return;
         }
 
@@ -3835,6 +3838,14 @@ impl CadApp {
                         return;
                     }
                 }
+            }
+            if self.draft.is_none() && !self.selected.is_empty() && self.transform_drag.is_none()
+                && !self.any_face_pick_active() && self.live_corner_drag.is_none()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+            {
+                self.selection_offset_input = Some(String::new());
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("selection_offset_xy")));
+                return;
             }
             self.confirm_active_draft_with_enter();
             self.typed_buf.clear();
@@ -4911,6 +4922,94 @@ impl CadApp {
         best.map(|(id, _)| id)
     }
 
+    fn show_selection_offset(&mut self, ui: &mut egui::Ui) {
+        let Some(input) = &mut self.selection_offset_input else { return };
+        let id = egui::Id::new("selection_offset_xy");
+        let (enter, cancel) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        ui.strong("Desplazar X Y (mm)");
+        let field = ui.add(egui::TextEdit::singleline(input).id(id).desired_width(160.0)
+            .hint_text("12,5 -3.25"));
+        let delta = geometry::parse_xy_pair(input);
+        if !input.is_empty() && delta.is_none() {
+            ui.label("Separa X e Y con un espacio");
+        } else {
+            ui.label("Enter para aplicar · Esc para cancelar");
+        }
+        if cancel || field.clicked_elsewhere() || self.selected.is_empty() {
+            field.surrender_focus();
+            self.selection_offset_input = None;
+        } else if enter {
+            if let Some((x, y)) = delta {
+                field.surrender_focus();
+                self.selection_offset_input = None;
+                self.offset_selection(Vec2::new(x, y));
+            } else {
+                field.request_focus();
+            }
+        } else if field.lost_focus() {
+            self.selection_offset_input = None;
+        }
+    }
+
+    fn offset_selection(&mut self, delta: Vec2) {
+        if delta == Vec2::ZERO || self.selected.is_empty() {
+            return;
+        }
+        self.doc.push_undo();
+        let selected = &self.selected;
+        // A spline has both editable nodes and sampled segments sharing its group ID.
+        let mut paths = HashSet::new();
+        let mut partial = HashSet::new();
+        for seg in &self.doc.segments {
+            if let Some(group) = seg.group_id {
+                if selected.contains(&seg.id) {
+                    paths.insert(group);
+                } else {
+                    partial.insert(group);
+                }
+            }
+        }
+        paths.retain(|id| !partial.contains(id));
+        paths.extend(self.doc.bezier_paths.iter().filter(|p| selected.contains(&p.id)).map(|p| p.id));
+        for seg in &mut self.doc.segments {
+            if selected.contains(&seg.id) || seg.group_id.is_some_and(|id| paths.contains(&id)) {
+                seg.p1 = seg.p1 + delta;
+                seg.p2 = seg.p2 + delta;
+            }
+        }
+        for path in &mut self.doc.bezier_paths {
+            if paths.contains(&path.id) {
+                for node in &mut path.nodes {
+                    node.anchor = node.anchor + delta;
+                    node.handle_in = node.handle_in.map(|p| p + delta);
+                    node.handle_out = node.handle_out.map(|p| p + delta);
+                }
+            }
+        }
+        for guide in &mut self.doc.guides {
+            if selected.contains(&guide.id) {
+                guide.orientation = geometry::translate_guide(guide.orientation, delta.x, delta.y);
+            }
+        }
+        for text in &mut self.doc.texts {
+            if selected.contains(&text.id) {
+                text.pos = text.pos + delta;
+            }
+        }
+        for dim in &mut self.doc.dimensions {
+            if selected.contains(&dim.id) {
+                dim.p1 = dim.p1 + delta;
+                dim.p2 = dim.p2 + delta;
+                dim.text_pos = dim.text_pos.map(|p| p + delta);
+                if let DimensionKind::Angle { vertex, .. } = &mut dim.kind {
+                    *vertex = *vertex + delta;
+                }
+            }
+        }
+        self.doc.mark_changed();
+        self.status = format!("Selección desplazada · X {:+} mm · Y {:+} mm", delta.x, delta.y);
+    }
+
     fn update_selection(&mut self, ids: impl IntoIterator<Item = u64>, ctrl: bool) {
         if self.deselect_mode || ctrl {
             for id in ids {
@@ -5499,7 +5598,7 @@ impl CadApp {
                 {
                     self.update_selection([id], ctrl);
                     self.last_anchor = None;
-                } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 1.8, false) {
+                } else if let Some((id, is_guide)) = self.nearest_segment_or_guide(world_raw, hit_tol * 1.8, true) {
                     if is_guide {
                         self.update_selection([id], ctrl);
                         self.last_anchor = None;
@@ -6723,7 +6822,7 @@ impl CadApp {
             }
             Tool::Transform => {
                 // Clicking outside the transform box selects a segment/group/circle so its transform box appears immediately
-                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, hit_tol * 2.5) {
+                if let Some(id) = self.spatial.nearest_segment(&self.doc, world_raw, f64::INFINITY) {
                     self.select_segment(id, ctrl);
                     self.status = format!(
                         "Transformar ({} trazo(s)): arrastra los cuadritos para escalar o el tirador superior para girar.",
@@ -9073,6 +9172,7 @@ impl CadApp {
     }
 
     fn reset_document_state(&mut self) {
+        self.selection_offset_input = None;
         self.deselect_mode = false;
         self.spatial = SpatialIndex::default();
         self.planar = PlanarGraph::default();
@@ -15279,7 +15379,7 @@ impl eframe::App for CadApp {
         // ====================================================================
         egui::TopBottomPanel::bottom("cad_bottom_help_row")
             .resizable(false)
-            .exact_height(26.0)
+            .exact_height(if self.selection_offset_input.is_some() { 34.0 } else { 26.0 })
             .frame(
                 egui::Frame::NONE
                     .fill(if light {
@@ -15292,9 +15392,13 @@ impl eframe::App for CadApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    if self.selection_offset_input.is_some() {
+                        self.show_selection_offset(ui);
+                        return;
+                    }
                     let hint = match self.tool {
                         _ if self.deselect_mode => "DESELECCIONAR · Clic o cuadro para quitar · Espacio para volver a añadir · P para centrar la vista en el puntero",
-                        Tool::Select => "Seleccionar (V) · Clic o cuadro para añadir · Espacio para deseleccionar · Clic en vértice seleccionado para moverlo · P para centrar la vista · Tab: Azul/Rojo · D: borrar",
+                        Tool::Select => "Seleccionar (V) · Clic o cuadro para añadir · Espacio para deseleccionar · Clic en vértice seleccionado para moverlo · P para centrar la vista · Enter para desplazar X Y · D: borrar",
                         Tool::Scale => "Escalar (S): clic para escalar por factor · S×2 cerca de una línea: estirar/acortar en su trayectoria (imán a guía inteligente / línea / vértice · Ctrl+clic: posición libre).",
                         Tool::Dimension => "M: cambiar modo (Punto a punto → X → Y → Ortogonal → Paralelas → Radio → Diámetro → Ángulo) · Shift+N: mover número.",
                         Tool::Text => "Texto (A): clic en el lienzo para añadir texto (Enter: confirmar · Esc: cancelar) · Clic en un texto existente para editarlo · Opciones abajo: color, tamaño y cambiar todos.",
