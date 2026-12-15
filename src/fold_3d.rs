@@ -230,10 +230,21 @@ fn cad_rot_to_gltf_mat3(r: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
-/// Converts a CAD (Z-up, mm) vector/point into glTF (Y-up, meters): `(x, z, -y) * scale`.
+/// Converts a CAD (Z-up, mm) vector/point with X mirrored (`-x, y, z`) into glTF (Y-up, meters):
+/// `(-x, z, -y) * scale`, so 2D print-side artwork maps unmirrored onto the 3D exterior (`-Z`) skin.
 #[inline]
-fn cad_vec_to_gltf(v: Vec3, scale: f64) -> [f32; 3] {
-    [(v.x * scale) as f32, (v.z * scale) as f32, (-v.y * scale) as f32]
+fn cad_vec_to_gltf_mirrored_x(v: Vec3, scale: f64) -> [f32; 3] {
+    [(-v.x * scale) as f32, (v.z * scale) as f32, (-v.y * scale) as f32]
+}
+
+/// Conjugates a 3x3 CAD rotation matrix by `M = diag(-1, 1, 1)` (`M * R * M`, `det = +1`).
+#[inline]
+fn mirror_rot_x_mat3(r: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [
+        [r[0][0], -r[0][1], -r[0][2]],
+        [-r[1][0], r[1][1], r[1][2]],
+        [-r[2][0], r[2][1], r[2][2]],
+    ]
 }
 
 /// Unit quaternion `[x, y, z, w]` rotating around glTF unit axis `axis` by `angle_rad`.
@@ -2444,7 +2455,72 @@ pub fn build_folded_mesh_with_options(
     }
     mesh.face_count = planar.solid_face_count();
     mesh.folded_count = folded_count;
+
+    // The 2D canvas shows the exterior (printed) side facing +Z, while positive 3D folds rise toward
+    // +Z so the exterior skin becomes the underside (-Z). Reflecting the folded 3D mesh across X
+    // (preserving right-handed outward normals, triangle winding, and hinge gizmo axes) is physically
+    // equivalent to flipping the printed flat sheet over before folding upwards, ensuring all exterior
+    // text and images read right-way-round (never mirrored) while staying 100% aligned across folds.
+    let pivot_x = planar
+        .faces
+        .get(support_root)
+        .map(|f| f.centroid.x)
+        .unwrap_or(mesh.center.x);
+    mirror_mesh_x_for_exterior_print(&mut mesh, pivot_x);
+
     mesh
+}
+
+/// Reflects a built `FoldedMesh3D` across the plane `X = pivot_x` while preserving right-handed
+/// outward triangle winding, normals, UVs, outline edges, support footprint, and 3D hinge gizmos.
+fn mirror_mesh_x_for_exterior_print(mesh: &mut FoldedMesh3D, pivot_x: f64) {
+    let reflect_pt = |p: Vec3| Vec3::new(2.0 * pivot_x - p.x, p.y, p.z);
+    let reflect_dir = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+
+    for tri in &mut mesh.tris {
+        let a = reflect_pt(tri.a);
+        let b = reflect_pt(tri.c);
+        let c = reflect_pt(tri.b);
+        tri.a = a;
+        tri.b = b;
+        tri.c = c;
+
+        tri.normal = reflect_dir(tri.normal);
+        let na = reflect_dir(tri.na);
+        let nb = reflect_dir(tri.nc);
+        let nc = reflect_dir(tri.nb);
+        tri.na = na;
+        tri.nb = nb;
+        tri.nc = nc;
+
+        std::mem::swap(&mut tri.ao_b, &mut tri.ao_c);
+        std::mem::swap(&mut tri.uv_b, &mut tri.uv_c);
+        std::mem::swap(&mut tri.board_uv_b, &mut tri.board_uv_c);
+    }
+
+    for (a, b, _) in &mut mesh.outline_edges {
+        *a = reflect_pt(*a);
+        *b = reflect_pt(*b);
+    }
+
+    for p in &mut mesh.support_footprint {
+        *p = reflect_pt(*p);
+    }
+    mesh.support_footprint.reverse();
+
+    for h in &mut mesh.hinges_3d {
+        let new_p1 = reflect_pt(h.p2_3d);
+        let new_p2 = reflect_pt(h.p1_3d);
+        h.p1_3d = new_p1;
+        h.p2_3d = new_p2;
+        h.pivot_3d = reflect_pt(h.pivot_3d);
+        // Negate reflected axis so `axis_3d × ref_zero_dir_3d = reflect_dir(old_axis × old_ref)`
+        h.axis_3d = reflect_dir(h.axis_3d) * -1.0;
+        h.ref_zero_dir_3d = reflect_dir(h.ref_zero_dir_3d);
+        h.child_dir_3d = reflect_dir(h.child_dir_3d);
+    }
+
+    mesh.center = reflect_pt(mesh.center);
 }
 
 // ============================================================================
@@ -2724,7 +2800,8 @@ pub fn export_animated_glb(
             let axis = Vec3::new(b.x - a.x, b.y - a.y, 0.0).normalized();
             hinge_origin_cad[child] = orig;
             hinge_axis_cad[child] = axis;
-            hinge_axis_gltf[child] = [axis.x, axis.z, -axis.y];
+            // X-mirrored CAD axis (-M * axis = (axis.x, -axis.y, -axis.z)) mapped to glTF (x, z, -y)
+            hinge_axis_gltf[child] = [axis.x, -axis.z, axis.y];
             queue.push_back(child);
         }
     }
@@ -2740,7 +2817,7 @@ pub fn export_animated_glb(
     let pivot_gltf: Vec<[f64; 3]> = (0..n_faces)
         .map(|fid| {
             let d = hinge_origin_cad[fid] - origin_cad;
-            [d.x * scale, d.z * scale, -d.y * scale]
+            [-d.x * scale, d.z * scale, -d.y * scale]
         })
         .collect();
 
@@ -2990,14 +3067,14 @@ pub fn export_animated_glb(
                 evaluate_crease_crush_field(p, &face_hinges, crease_w, crush_depth);
             let z_top = half_t * scale_z;
             let z_bot = -half_t * scale_z;
-            let top_g = cad_vec_to_gltf(Vec3::new(p.x, p.y, z_top) - origin_cad, scale);
-            let bot_g = cad_vec_to_gltf(Vec3::new(p.x, p.y, z_bot) - origin_cad, scale);
+            let top_g = cad_vec_to_gltf_mirrored_x(Vec3::new(p.x, p.y, z_top) - origin_cad, scale);
+            let bot_g = cad_vec_to_gltf_mirrored_x(Vec3::new(p.x, p.y, z_bot) - origin_cad, scale);
             let dz_dx = half_t * gx;
             let dz_dy = half_t * gy;
             let nt_c = Vec3::new(-dz_dx, -dz_dy, 1.0).normalized();
             let nb_c = Vec3::new(-dz_dx, -dz_dy, -1.0).normalized();
-            let nt_g = cad_vec_to_gltf(nt_c, 1.0);
-            let nb_g = cad_vec_to_gltf(nb_c, 1.0);
+            let nt_g = cad_vec_to_gltf_mirrored_x(nt_c, 1.0);
+            let nb_g = cad_vec_to_gltf_mirrored_x(nb_c, 1.0);
             let uv = compute_uv(p);
             let (j, w) = eval_skin(p);
             (top_g, bot_g, nt_g, nb_g, uv, shade as f32, j, w)
@@ -3012,14 +3089,14 @@ pub fn export_animated_glb(
             for i in 1..verts.len() - 1 {
                 let v1 = verts[i];
                 let v2 = verts[i + 1];
-                // Interior (top +Z_cad -> +Y_gltf) — welded seamlessly across all fold hinges
+                // Interior (top +Z_cad -> +Y_gltf, winding swapped for X-mirror) — welded seamlessly across all fold hinges
                 prim_int.push_vert(v0.0, v0.2, v0.4, v0.5, v0.6, v0.7, true);
-                prim_int.push_vert(v1.0, v1.2, v1.4, v1.5, v1.6, v1.7, true);
                 prim_int.push_vert(v2.0, v2.2, v2.4, v2.5, v2.6, v2.7, true);
-                // Exterior (bottom -Z_cad -> -Y_gltf, reversed winding) — welded seamlessly across all fold hinges
+                prim_int.push_vert(v1.0, v1.2, v1.4, v1.5, v1.6, v1.7, true);
+                // Exterior (bottom -Z_cad -> -Y_gltf, winding restored for X-mirror) — welded seamlessly across all fold hinges
                 prim_ext.push_vert(v0.1, v0.3, v0.4, v0.5, v0.6, v0.7, true);
-                prim_ext.push_vert(v2.1, v2.3, v2.4, v2.5, v2.6, v2.7, true);
                 prim_ext.push_vert(v1.1, v1.3, v1.4, v1.5, v1.6, v1.7, true);
+                prim_ext.push_vert(v2.1, v2.3, v2.4, v2.5, v2.6, v2.7, true);
             }
         }
 
@@ -3069,7 +3146,7 @@ pub fn export_animated_glb(
                     1
                 };
                 let edge_n_cad = Vec3::new(b.y - a.y, -(b.x - a.x), 0.0).normalized();
-                let edge_n_g = cad_vec_to_gltf(edge_n_cad, 1.0);
+                let edge_n_g = cad_vec_to_gltf_mirrored_x(edge_n_cad, 1.0);
                 for k in 0..num_sub {
                     let f0 = (k as f64) / (num_sub as f64);
                     let f1 = ((k + 1) as f64) / (num_sub as f64);
@@ -3082,12 +3159,12 @@ pub fn export_animated_glb(
                     let v_bot = 0.04_f32;
                     let v_top = 0.96_f32;
                     prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
-                    prim_edge.push_vert(b0, edge_n_g, [u0, v_bot], sh0, j0, w0, false);
                     prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
+                    prim_edge.push_vert(b0, edge_n_g, [u0, v_bot], sh0, j0, w0, false);
 
                     prim_edge.push_vert(t0, edge_n_g, [u0, v_top], sh0, j0, w0, false);
-                    prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
                     prim_edge.push_vert(t1, edge_n_g, [u1, v_top], sh1, j1, w1, false);
+                    prim_edge.push_vert(b1, edge_n_g, [u1, v_bot], sh1, j1, w1, false);
                 }
             }
         }
@@ -3188,10 +3265,10 @@ pub fn export_animated_glb(
         }
         // Compute Root_Apoyo transform in centered glTF coordinates so `support_root` rests flat on Y=0
         let inv_s = xfs[support_root].inverse();
-        let r_root_gltf = cad_rot_to_gltf_mat3(inv_s.r);
+        let r_root_gltf = cad_rot_to_gltf_mat3(mirror_rot_x_mat3(inv_s.r));
         let q_root = mat3_to_quat(r_root_gltf);
         let t_cad_centered = inv_s.transform_point(origin_cad) - origin_cad;
-        let mut t_root = cad_vec_to_gltf(t_cad_centered, scale);
+        let mut t_root = cad_vec_to_gltf_mirrored_x(t_cad_centered, scale);
         t_root[1] += (half_t * scale) as f32;
         (angles, t_root, q_root)
     };
@@ -5129,8 +5206,14 @@ mod tests {
             BoardMaterial::KraftKraft,
             FoldOptions::default(),
         );
+        let tang_pivot_x = tang_mesh
+            .root_face_id
+            .and_then(|rid| gt.faces.get(rid))
+            .map(|f| f.centroid.x)
+            .unwrap_or(0.0);
         for hole_c in [Vec2::new(103.0, 50.0), Vec2::new(103.0, 150.0)] {
             assert!(gt.face_at_point(hole_c).is_none());
+            let hole_3d = Vec2::new(2.0 * tang_pivot_x - hole_c.x, hole_c.y);
             let hits = tang_mesh.tris.iter().any(|t| {
                 if t.is_edge {
                     return false;
@@ -5138,7 +5221,7 @@ mod tests {
                 let a = Vec2::new(t.a.x, t.a.y);
                 let b = Vec2::new(t.b.x, t.b.y);
                 let c = Vec2::new(t.c.x, t.c.y);
-                tri_cross_2d(a, b, c).abs() > 1e-4 && pt_in_tri_2d(hole_c, a, b, c)
+                tri_cross_2d(a, b, c).abs() > 1e-4 && pt_in_tri_2d(hole_3d, a, b, c)
             });
             assert!(
                 !hits,
@@ -5274,5 +5357,86 @@ mod tests {
                 && st_tuck_tab < st_tuck,
             "Mailer #150010 folding order must be strictly coherent without self-intersection: front={st_front}, corner={st_corner}, side_outer={st_side_outer}, rail={st_side_rail}, inner={st_side_inner}, lid_wing={st_lid_wing}, lid={st_lid}, tuck_tab={st_tuck_tab}, tuck={st_tuck}"
         );
+    }
+
+    #[test]
+    fn exterior_artwork_is_never_mirrored_and_hinges_match_in_3d() {
+        let doc = crate::templates::generate_b1_sin_retranqueos(300.0, 200.0, 250.0);
+        let graph = crate::planar::build_planar_graph(&doc, None);
+        let (bmin, bmax) = graph.bbox.expect("B1 bbox");
+        let art = ArtworkTransform {
+            center: Vec2::new((bmin.x + bmax.x) * 0.5, (bmin.y + bmax.y) * 0.5),
+            width_mm: bmax.x - bmin.x,
+            height_mm: bmax.y - bmin.y,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+        };
+        let mesh = build_folded_mesh_with_options(
+            &graph,
+            1.0,
+            3.0,
+            BoardMaterial::KraftKraft,
+            FoldOptions {
+                artwork: Some(art),
+                ..FoldOptions::default()
+            },
+        );
+
+        let mut checked_ext = 0usize;
+        for tri in &mesh.tris {
+            if !tri.is_exterior || tri.is_edge {
+                continue;
+            }
+            let e1 = tri.b - tri.a;
+            let e2 = tri.c - tri.a;
+            let geom_n = e1.cross(e2);
+            if geom_n.len() < 1e-6 {
+                continue;
+            }
+            assert!(
+                geom_n.dot(tri.normal) > 0.0,
+                "Exterior triangle winding must match outward normal"
+            );
+
+            // UV Jacobian: du1/dv1 on e1, du2/dv2 on e2.
+            // Image right = +u, image up = -v.
+            // det = du1 * (-dv2) - du2 * (-dv1) = du2 * dv1 - du1 * dv2.
+            // For an unmirrored texture viewed from outside along -N_ext,
+            // (dP/du × dP/d(-v)) · N_ext has the same sign as `det` * (e1 × e2) · N_ext > 0,
+            // i.e., `det > 0`.
+            let du1 = (tri.uv_b[0] - tri.uv_a[0]) as f64;
+            let dv1 = (tri.uv_b[1] - tri.uv_a[1]) as f64;
+            let du2 = (tri.uv_c[0] - tri.uv_a[0]) as f64;
+            let dv2 = (tri.uv_c[1] - tri.uv_a[1]) as f64;
+            let uv_area = du2 * dv1 - du1 * dv2;
+            if uv_area.abs() > 1e-10 {
+                assert!(
+                    uv_area > 0.0,
+                    "Exterior artwork UV must be right-handed (unmirrored), got uv_area={uv_area}"
+                );
+                checked_ext += 1;
+            }
+        }
+        assert!(checked_ext > 20, "Expected many exterior triangles with valid UV area, got {checked_ext}");
+
+        // Verify 3D hinge gizmo axes remain right-handed and match child_dir_3d
+        assert!(!mesh.hinges_3d.is_empty());
+        for h in &mesh.hinges_3d {
+            let dir_p = (h.p2_3d - h.p1_3d).normalized();
+            assert!(
+                dir_p.dot(h.axis_3d) > 0.999,
+                "Hinge axis_3d must align with (p2_3d - p1_3d)"
+            );
+            let u0 = h.ref_zero_dir_3d.normalized();
+            let u1 = h.axis_3d.cross(u0).normalized();
+            let rad = h.current_angle_deg.to_radians();
+            let expected_child = (u0 * rad.cos() + u1 * rad.sin()).normalized();
+            assert!(
+                expected_child.dot(h.child_dir_3d.normalized()) > 0.999,
+                "Hinge gizmo rotation plane must match child_dir_3d (angle={})",
+                h.current_angle_deg
+            );
+        }
     }
 }
