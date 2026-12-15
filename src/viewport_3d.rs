@@ -58,6 +58,7 @@ pub struct NumberedFoldsUi<'a> {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Viewport3DResult {
+    pub object_delta: Option<(usize, Vec3, f64, bool)>,
     pub picked_face_id: Option<usize>,
     pub picked_hinge_idx: Option<usize>,
     pub hovered_canvas: bool,
@@ -189,6 +190,8 @@ fn snap_gizmo_angle(raw_deg: f64, step_5deg: bool, ctrl: bool, shift: bool) -> f
 
 #[derive(Debug, Clone)]
 pub struct Camera3D {
+    pub placing: bool,
+    pub object_drag: Option<(usize, Vec3)>,
     pub yaw: f64,      // radians around +Z
     pub pitch: f64,    // radians elevation from XY plane
     pub distance: f64, // mm from target
@@ -205,6 +208,8 @@ pub struct Camera3D {
 impl Default for Camera3D {
     fn default() -> Self {
         Self {
+            placing: false,
+            object_drag: None,
             yaw: -0.68,
             pitch: 0.56,
             distance: 320.0,
@@ -244,7 +249,7 @@ impl Camera3D {
         (rect.height().min(rect.width()) as f64) * 1.15
     }
 
-    fn project(&self, p: Vec3, rect: Rect, eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) -> Option<(Pos2, f64)> {
+    pub(crate) fn project(&self, p: Vec3, rect: Rect, eye: Vec3, right: Vec3, up: Vec3, forward: Vec3) -> Option<(Pos2, f64)> {
         let rel = p - eye;
         let z = rel.dot(forward);
         let focal = Self::focal_px(rect);
@@ -280,6 +285,39 @@ impl Camera3D {
             let dir = (forward + right * (dx / focal) + up * (dy / focal)).normalized();
             (eye, dir)
         }
+    }
+
+    fn hit_object(&self, pos: Pos2, rect: Rect, mesh_3d: &FoldedMesh3D) -> Option<(usize, Vec3)> {
+        let (eye, right, up, forward) = self.basis();
+        let (ro, rd) = self.screen_ray(pos, rect, eye, right, up, forward);
+        let mut best_t = f64::INFINITY;
+        let mut best_fid: Option<usize> = None;
+        for tri in &mesh_3d.tris {
+            let e1 = tri.b - tri.a;
+            let e2 = tri.c - tri.a;
+            let h = rd.cross(e2);
+            let a = e1.dot(h);
+            if a.abs() < 1e-9 {
+                continue;
+            }
+            let f = 1.0 / a;
+            let s = ro - tri.a;
+            let u = f * s.dot(h);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = s.cross(e1);
+            let v = f * rd.dot(q);
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = f * e2.dot(q);
+            if t > 0.5 && t < best_t {
+                best_t = t;
+                best_fid = Some(tri.face_id);
+            }
+        }
+        best_fid.map(|fid| (fid, ro + rd * best_t))
     }
 
     fn world_per_pixel_at_depth(&self, depth_z: f64, rect: Rect) -> f64 {
@@ -1426,6 +1464,39 @@ pub fn show_3d_viewport(
     };
     let block_canvas_nav = studio.jpg_crop_active || over_corner_gizmo || over_fold_gizmo || dragging_fold_gizmo;
 
+    // A drag starting on cardboard moves the entire blank. Empty space still orbits.
+    if !cam.placing || !response.dragged_by(egui::PointerButton::Primary) {
+        cam.object_drag = None;
+    } else if !block_canvas_nav {
+        let first = response.drag_started_by(egui::PointerButton::Primary);
+        let pos = response.interact_pointer_pos();
+        let start = ui.input(|i| i.pointer.press_origin());
+        if first {
+            cam.object_drag = start.and_then(|p| cam.hit_object(p, rect, mesh_3d));
+        }
+        if let (Some((fid, hit)), Some(now)) = (cam.object_drag, pos) {
+            let prev = if first { start.unwrap_or(now) } else { now - response.drag_delta() };
+            let (eye, right, up, forward) = cam.basis();
+            let at_height = |p| {
+                let (o, d) = cam.screen_ray(p, rect, eye, right, up, forward);
+                let t = (hit.z - o.z) / d.z;
+                (d.z.abs() > 0.06 && t > 0. && t < cam.distance * 8.).then_some(o + d * t)
+            };
+            let scale = cam.world_per_pixel_at_depth((hit - eye).dot(forward), rect);
+            let d = now - prev;
+            let (offset, angle) = if ui.input(|i| i.modifiers.shift) {
+                (Vec3::ZERO, d.x as f64 * 0.5)
+            } else if let (Some(a), Some(b)) = (at_height(prev), at_height(now)) {
+                (Vec3::new(b.x - a.x, b.y - a.y, 0.), 0.)
+            } else {
+                (right * (d.x as f64 * scale) - up * (d.y as f64 * scale), 0.)
+            };
+            result.object_delta = Some((fid, offset, angle, first));
+            ui.ctx().set_cursor_icon(CursorIcon::Move);
+        }
+    }
+    let block_canvas_nav = block_canvas_nav || cam.object_drag.is_some();
+
     // Orbit (Left Drag — blocked when grabbing the 3D Hinge Rotation Gizmo or corner XYZ gizmo)
     if !block_canvas_nav && response.dragged_by(egui::PointerButton::Primary) {
         let d = response.drag_delta();
@@ -1585,37 +1656,7 @@ pub fn show_3d_viewport(
             best.map(|(hi, _, _)| hi)
         };
 
-        let pick_face_ray = |sp: Pos2| -> Option<usize> {
-            let (ro, rd) = cam.screen_ray(sp, rect, eye, right, up, forward);
-            let mut best_t = f64::INFINITY;
-            let mut best_fid: Option<usize> = None;
-            for tri in &mesh_3d.tris {
-                let e1 = tri.b - tri.a;
-                let e2 = tri.c - tri.a;
-                let h = rd.cross(e2);
-                let a = e1.dot(h);
-                if a.abs() < 1e-9 {
-                    continue;
-                }
-                let f = 1.0 / a;
-                let s = ro - tri.a;
-                let u = f * s.dot(h);
-                if !(0.0..=1.0).contains(&u) {
-                    continue;
-                }
-                let q = s.cross(e1);
-                let v = f * rd.dot(q);
-                if v < 0.0 || u + v > 1.0 {
-                    continue;
-                }
-                let t = f * e2.dot(q);
-                if t > 0.5 && t < best_t {
-                    best_t = t;
-                    best_fid = Some(tri.face_id);
-                }
-            }
-            best_fid
-        };
+        let pick_face_ray = |sp: Pos2| cam.hit_object(sp, rect, mesh_3d).map(|hit| hit.0);
 
         let can_pick_existing = show_fold_gizmo && has_steps && !*fold_animating;
         let mut hovered_face_id: Option<usize> = None;

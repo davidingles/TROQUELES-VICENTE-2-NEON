@@ -420,6 +420,34 @@ pub struct FoldOptions<'a> {
     pub crease_width_scale: Option<f64>,
 }
 
+/// Rigid placement in the printed-side 3D view, independent of the 2D die.
+/// Identify the component by its base center rather than transient face indices.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ObjectPose {
+    pub anchor: Vec2,
+    pub offset: [f64; 3],
+    pub degrees: [f64; 3],
+}
+
+impl ObjectPose {
+    pub fn new(anchor: Vec2) -> Self {
+        Self { anchor, offset: [0.; 3], degrees: [0.; 3] }
+    }
+
+    fn cad_transform(self) -> Transform3D {
+        let pivot = Vec3::new(self.anchor.x, self.anchor.y, 0.);
+        // X is reflected after folding, so angular Y and Z have reversed signs.
+        let [x, y, z] = self.degrees.map(f64::to_radians);
+        let turn = |axis, rad| Transform3D::rotation_around_axis(pivot, axis, rad);
+        let mut xf = turn(Vec3::new(0., 0., 1.), -z)
+            .compose(&turn(Vec3::new(0., 1., 0.), -y))
+            .compose(&turn(Vec3::new(1., 0., 0.), x));
+        let [dx, dy, dz] = self.offset;
+        xf.t = xf.t + Vec3::new(-dx, dy, dz);
+        xf
+    }
+}
+
 /// A die can carry multiple separate blanks, e.g. a lid beside its tray.
 /// Use the selected base for its component and the largest panel of each
 /// other component. The mesh, editing handles and exported rig must agree.
@@ -452,6 +480,36 @@ fn fold_roots(
         roots.push(root);
     }
     roots
+}
+
+/// Map each face to the same component root used for folding and skinning.
+pub fn object_roots(planar: &PlanarGraph) -> Vec<usize> {
+    let n = planar.faces.len();
+    if n == 0 { return Vec::new(); }
+    let mut adj = vec![Vec::new(); n];
+    for h in &planar.hinges {
+        adj[h.face_a].push((h.face_b, h.p1, h.p2));
+        adj[h.face_b].push((h.face_a, h.p1, h.p2));
+    }
+    let mut roots = vec![usize::MAX; n];
+    for root in fold_roots(planar, planar.base_face_id.unwrap_or(0), &adj) {
+        let mut stack = vec![root];
+        roots[root] = root;
+        while let Some(u) = stack.pop() {
+            for &(v, _, _) in &adj[u] {
+                if roots[v] == usize::MAX {
+                    roots[v] = root;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn pose_for_root(planar: &PlanarGraph, root: usize, poses: &[ObjectPose]) -> Option<Transform3D> {
+    poses.iter().find(|p| p.anchor.dist(planar.faces[root].centroid) < 1e-5)
+        .map(|p| p.cad_transform())
 }
 
 /// Plans a physically coherent, non-self-intersecting multi-stage folding sequence
@@ -1786,6 +1844,17 @@ pub fn build_folded_mesh_with_options(
     material: BoardMaterial,
     opts: FoldOptions<'_>,
 ) -> FoldedMesh3D {
+    build_placed_mesh(planar, fold_progress, thickness_mm, material, opts, &[])
+}
+
+pub fn build_placed_mesh(
+    planar: &PlanarGraph,
+    fold_progress: f64,
+    thickness_mm: f64,
+    material: BoardMaterial,
+    opts: FoldOptions<'_>,
+    poses: &[ObjectPose],
+) -> FoldedMesh3D {
     let mut mesh = FoldedMesh3D::default();
     if planar.faces.is_empty() {
         return mesh;
@@ -1858,11 +1927,23 @@ pub fn build_folded_mesh_with_options(
         }
     }
 
+    // Place whole components before the shared support transform. Derive support
+    // from the original bones, otherwise moving the base would cancel its pose.
+    let support_xf = transforms[support_root];
+    if !poses.is_empty() {
+        let roots = object_roots(planar);
+        for (fid, xf) in transforms.iter_mut().enumerate() {
+            if let Some(placement) = pose_for_root(planar, roots[fid], poses) {
+                *xf = xf.map(|current| placement.compose(&current));
+            }
+        }
+    }
+
     // Rigid Re-Grounding: if user chose a different `Apoyo` (`support_root`), apply
     // `inv(transforms[support_root])` globally so `support_root` rests 100% flat on Z = 0.0
     // while EVERY dihedral fold angle and animation step stays mathematically intact!
     if support_root != fold_root {
-        if let Some(s_xf) = transforms[support_root] {
+        if let Some(s_xf) = support_xf {
             let inv_s = s_xf.inverse();
             for t in &mut transforms {
                 if let Some(cur) = *t {
@@ -2728,6 +2809,18 @@ pub fn export_animated_glb(
     opts: FoldOptions<'_>,
     final_fold_progress: f64,
     artwork_img: Option<GlbArtworkInput<'_>>,
+) -> Vec<u8> {
+    export_placed_glb(planar, thickness_mm, material, opts, final_fold_progress, artwork_img, &[])
+}
+
+pub fn export_placed_glb(
+    planar: &PlanarGraph,
+    thickness_mm: f64,
+    material: BoardMaterial,
+    opts: FoldOptions<'_>,
+    final_fold_progress: f64,
+    artwork_img: Option<GlbArtworkInput<'_>>,
+    poses: &[ObjectPose],
 ) -> Vec<u8> {
     if planar.faces.is_empty() {
         return export_glb(&FoldedMesh3D::default(), material);
@@ -3678,6 +3771,15 @@ pub fn export_animated_glb(
         } else {
             [0.0_f32, 0.0, 0.0, 1.0]
         };
+        // A root panel has no hinge animation channels. Its fixed local pose
+        // moves all child bones without modifying UVs, bind matrices or clips.
+        let (local_t, local_q) = if parent_face[fid].is_none() {
+            if let Some(xf) = pose_for_root(planar, fid, poses) {
+                let t = xf.transform_point(origin_cad) - origin_cad;
+                (cad_vec_to_gltf_mirrored_x(t, scale),
+                 mat3_to_quat(cad_rot_to_gltf_mat3(mirror_rot_x_mat3(xf.r))))
+            } else { (local_t, local_q) }
+        } else { (local_t, local_q) };
         let mut node = serde_json::json!({
             "name": format!("Panel_{fid}"),
             "translation": local_t,

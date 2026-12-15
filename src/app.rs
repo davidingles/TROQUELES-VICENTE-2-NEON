@@ -32,6 +32,7 @@ use crate::viewport_3d::{self, Camera3D};
 #[cfg(test)]
 mod tests;
 mod ai;
+mod placement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -158,6 +159,8 @@ pub struct ArtworkSnapshot {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FoldStateSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<fold_3d::ObjectPose>,
     pub support_face_pt: Option<Vec2>,
     pub fold_order_pts: Vec<Vec2>,
     #[serde(default)]
@@ -886,6 +889,8 @@ pub struct CadApp {
     pub fold_max_caps_pts: Vec<(Vec2, f64)>,
     pub selected_fold_track: Option<usize>,
     pub selected_keyframes: Vec<(usize, usize)>,
+    placements: Vec<fold_3d::ObjectPose>,
+    selected_object: Option<Vec2>,
     pub fold_undo_stack: Vec<FoldStateSnapshot>,
     pub fold_redo_stack: Vec<FoldStateSnapshot>,
     pub animation_cleared: bool,
@@ -1140,6 +1145,8 @@ impl Default for CadApp {
             fold_max_caps_pts: Vec::new(),
             selected_fold_track: None,
             selected_keyframes: Vec::new(),
+            placements: Vec::new(),
+            selected_object: None,
             fold_undo_stack: Vec::new(),
             fold_redo_stack: Vec::new(),
             animation_cleared: true,
@@ -9726,6 +9733,8 @@ public class MapiHelper {{\n\
     }
 
     fn reset_3d_fold_state(&mut self) {
+        self.placements.clear();
+        self.end_placement();
         self.support_face_pt = None;
         self.picking_support = false;
         self.fold_pick_mode = FoldPickMode::None;
@@ -9751,6 +9760,7 @@ public class MapiHelper {{\n\
 
     fn fold_snapshot(&self) -> FoldStateSnapshot {
         FoldStateSnapshot {
+            placements: self.placements.clone(),
             support_face_pt: self.support_face_pt,
             fold_order_pts: self.fold_order_pts.clone(),
             numbered_fold_pts: self.numbered_fold_pts.clone(),
@@ -9769,6 +9779,7 @@ public class MapiHelper {{\n\
     }
 
     fn restore_fold_snapshot(&mut self, snap: FoldStateSnapshot) {
+        self.placements = snap.placements;
         self.support_face_pt = snap.support_face_pt;
         self.fold_order_pts = snap.fold_order_pts;
         self.numbered_fold_pts = snap.numbered_fold_pts;
@@ -9801,6 +9812,7 @@ public class MapiHelper {{\n\
     }
 
     fn is_3d_undo_context(&self) -> bool {
+        if self.cam_3d.placing { return true; }
         self.view_mode == ViewMode::Mode3D
             || self.tool == Tool::View3D
             || self.fold_pick_mode != FoldPickMode::None
@@ -10502,7 +10514,15 @@ public class MapiHelper {{\n\
                 changed = true;
             }
         }
-        if let Some(hi) = res.picked_hinge_idx {
+        if self.cam_3d.placing {
+            if let Some((fid, delta, angle, first)) = res.object_delta {
+                self.drag_object(fid, delta, angle, first);
+                changed = true;
+            } else if let Some(fid) = res.picked_face_id {
+                self.select_object(fid);
+                changed = true;
+            }
+        } else if let Some(hi) = res.picked_hinge_idx {
             if let Some(h3) = self.cached_mesh_3d.hinges_3d.get(hi).copied() {
                 self.handle_3d_hinge_pick(h3);
                 changed = true;
@@ -11277,6 +11297,12 @@ public class MapiHelper {{\n\
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.planar.revision.hash(&mut hasher);
+        for pose in &self.placements {
+            pose.anchor.x.to_bits().hash(&mut hasher);
+            pose.anchor.y.to_bits().hash(&mut hasher);
+            pose.offset.map(f64::to_bits).hash(&mut hasher);
+            pose.degrees.map(f64::to_bits).hash(&mut hasher);
+        }
         self.planar.base_face_id.hash(&mut hasher);
         self.fold_progress.to_bits().hash(&mut hasher);
         self.board_thickness_mm.to_bits().hash(&mut hasher);
@@ -11329,7 +11355,7 @@ public class MapiHelper {{\n\
                     keyframes: kfs.as_slice(),
                 })
                 .collect();
-            self.cached_mesh_3d = fold_3d::build_folded_mesh_with_options(
+            self.cached_mesh_3d = fold_3d::build_placed_mesh(
                 &self.planar,
                 self.fold_progress,
                 self.board_thickness_mm,
@@ -11348,6 +11374,7 @@ public class MapiHelper {{\n\
                     crease_depth: Some(self.studio_3d.crease_depth),
                     crease_width_scale: Some(self.studio_3d.crease_width_scale),
                 },
+                &self.placements,
             );
             self.mesh_3d_key = key;
         }
@@ -11441,7 +11468,7 @@ public class MapiHelper {{\n\
         } else {
             self.max_anim_progress()
         };
-        Ok(fold_3d::export_animated_glb(
+        Ok(fold_3d::export_placed_glb(
             &self.planar,
             self.board_thickness_mm,
             self.board_material,
@@ -11461,6 +11488,7 @@ public class MapiHelper {{\n\
             },
             final_prog,
             artwork_img,
+            &self.placements,
         ))
     }
 
@@ -14771,6 +14799,11 @@ impl eframe::App for CadApp {
                         }
                     }
 
+                    if self.view_mode != ViewMode::Mode2D && ui.selectable_label(self.cam_3d.placing, "Colocar 3D")
+                        .on_hover_text("Mover y girar piezas completas sin modificar el plano").clicked()
+                    {
+                        if self.cam_3d.placing { self.end_placement(); } else { self.start_placement(); }
+                    }
                     if self.ai_source().is_some() && ui.button(self.ai_layers_label())
                         .on_hover_text("Elegir capas visibles y actualizar la gráfica desde el archivo original").clicked()
                     {
@@ -17998,7 +18031,12 @@ impl eframe::App for CadApp {
             .root_face_id
             .and_then(|id| self.planar.faces.get(id))
             .map(|f| f.label.clone());
-        let pick_banner_3d = self.current_3d_pick_banner();
+        if self.view_mode == ViewMode::Mode2D || self.picking_base || self.current_3d_pick_banner().is_some() {
+            self.end_placement();
+        }
+        let pick_banner_3d = if self.cam_3d.placing {
+            Some("Colocar 3D · Selecciona una pieza")
+        } else { self.current_3d_pick_banner() };
         if self.view_mode != ViewMode::Mode2D {
             self.ensure_corrugated_edge_textures(ctx);
         }
@@ -18014,7 +18052,7 @@ impl eframe::App for CadApp {
         let max_anim_prog_3d = self.max_anim_progress();
         let fold_steps_ui_3d = self.build_fold_steps_ui();
         let active_step_idx_3d = self.selected_fold_track;
-        let show_fold_gizmo_3d = !self.picking_support
+        let show_fold_gizmo_3d = !self.cam_3d.placing && !self.picking_support
             && !self.picking_base
             && (self.tool == Tool::View3D
                 || self.fold_pick_mode != FoldPickMode::None
@@ -18084,6 +18122,7 @@ impl eframe::App for CadApp {
                         pick_banner_3d,
                         support_label_3d.as_deref(),
                     );
+                    Self::draw_object_selection(ui, self.selected_object, &self.cam_3d, &self.planar, &self.cached_mesh_3d);
                     if res.hovered_canvas {
                         self.mouse_over_3d = true;
                     }
@@ -18148,6 +18187,7 @@ impl eframe::App for CadApp {
                         pick_banner_3d,
                         support_label_3d.as_deref(),
                     );
+                    Self::draw_object_selection(ui, self.selected_object, &self.cam_3d, &self.planar, &self.cached_mesh_3d);
                     if res.hovered_canvas {
                         self.mouse_over_3d = true;
                     }
@@ -21291,6 +21331,7 @@ impl eframe::App for CadApp {
                 }
             });
 
+        self.show_placement(ctx);
         self.show_ai_windows(ctx);
         self.show_fase4_modals(ctx);
         self.show_part_options_window(ctx);
