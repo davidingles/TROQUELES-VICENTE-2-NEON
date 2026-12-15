@@ -420,6 +420,40 @@ pub struct FoldOptions<'a> {
     pub crease_width_scale: Option<f64>,
 }
 
+/// A die can carry multiple separate blanks, e.g. a lid beside its tray.
+/// Use the selected base for its component and the largest panel of each
+/// other component. The mesh, editing handles and exported rig must agree.
+fn fold_roots(
+    planar: &PlanarGraph,
+    primary: usize,
+    adj: &[Vec<(usize, Vec2, Vec2)>],
+) -> Vec<usize> {
+    let mut seen = vec![false; adj.len()];
+    let mut roots = Vec::new();
+    let mut stack = Vec::new();
+    for start in std::iter::once(primary).chain(0..adj.len()) {
+        if seen[start] {
+            continue;
+        }
+        let mut root = start;
+        seen[start] = true;
+        stack.push(start);
+        while let Some(u) = stack.pop() {
+            if start != primary && planar.faces[u].area_mm2 > planar.faces[root].area_mm2 {
+                root = u;
+            }
+            for &(v, _, _) in &adj[u] {
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        roots.push(root);
+    }
+    roots
+}
+
 /// Plans a physically coherent, non-self-intersecting multi-stage folding sequence
 /// `(face_id, step_number)` (1-based) adapted to the structural topology of `planar`:
 /// - **Mailers / Double-wall Trays (e.g. FEFCO 0427 / `#150010`)**:
@@ -474,9 +508,11 @@ pub fn plan_coherent_auto_fold_steps(
     let mut hinge_len = vec![0.0_f64; n_faces];
     let mut outward_span = vec![0.0_f64; n_faces];
 
-    visited[fold_root] = true;
     let mut q = VecDeque::new();
-    q.push_back(fold_root);
+    for root in fold_roots(planar, fold_root, &adj) {
+        visited[root] = true;
+        q.push_back(root);
+    }
     let mut bfs_order: Vec<usize> = Vec::new();
 
     while let Some(u) = q.pop_front() {
@@ -1303,14 +1339,8 @@ pub fn compute_hinge_links(
 
     let mut canon_edges: Vec<CanonEdge> = Vec::with_capacity(n_faces.saturating_sub(1));
     let mut visited = vec![false; n_faces];
-    let mut seeds = Vec::with_capacity(n_faces);
-    seeds.push(fold_root);
-    for fid in 0..n_faces {
-        if fid != fold_root {
-            seeds.push(fid);
-        }
-    }
-    for start in seeds {
+    let roots = fold_roots(planar, fold_root, &adj);
+    for &start in &roots {
         if visited[start] {
             continue;
         }
@@ -1346,14 +1376,7 @@ pub fn compute_hinge_links(
 
     let mut links = Vec::with_capacity(canon_edges.len());
     let mut vis_re = vec![false; n_faces];
-    let mut re_seeds = Vec::with_capacity(n_faces);
-    re_seeds.push(support_root);
-    for fid in 0..n_faces {
-        if fid != support_root {
-            re_seeds.push(fid);
-        }
-    }
-    for start in re_seeds {
+    for start in std::iter::once(support_root).chain(roots) {
         if vis_re[start] {
             continue;
         }
@@ -1795,12 +1818,17 @@ pub fn build_folded_mesh_with_options(
         }
     }
 
-    // BFS kinematic tree from canonical fold_root
+    // Place each independent blank on the same table in its original XY position.
     let mut transforms: Vec<Option<Transform3D>> = vec![None; n_faces];
-    transforms[fold_root] = Some(Transform3D::IDENTITY);
     let mut queue = VecDeque::new();
-    queue.push_back(fold_root);
-    let mut folded_count = 1usize;
+    let mut folded_count = 0;
+    for root in fold_roots(planar, fold_root, &adj) {
+        transforms[root] = Some(Transform3D::IDENTITY);
+        if root == fold_root || !adj[root].is_empty() {
+            folded_count += 1;
+            queue.push_back(root);
+        }
+    }
 
     while let Some(parent) = queue.pop_front() {
         let parent_xf = transforms[parent].unwrap();
@@ -1827,13 +1855,6 @@ pub fn build_folded_mesh_with_options(
             transforms[child] = Some(child_xf);
             folded_count += 1;
             queue.push_back(child);
-        }
-    }
-
-    // Any disconnected islands remain flat on Z=0
-    for t in &mut transforms {
-        if t.is_none() {
-            *t = Some(Transform3D::IDENTITY);
         }
     }
 
@@ -2774,9 +2795,12 @@ pub fn export_animated_glb(
     let mut hinge_axis_gltf: Vec<[f64; 3]> = vec![[1.0, 0.0, 0.0]; n_faces];
     let mut bfs_order: Vec<usize> = Vec::with_capacity(n_faces);
 
-    visited[fold_root] = true;
+    let root_children_faces = fold_roots(planar, fold_root, &adj);
     let mut queue = VecDeque::new();
-    queue.push_back(fold_root);
+    for &root in &root_children_faces {
+        visited[root] = true;
+        queue.push_back(root);
+    }
     while let Some(parent) = queue.pop_front() {
         bfs_order.push(parent);
         for &(child, hp1, hp2) in &adj[parent] {
@@ -2803,14 +2827,6 @@ pub fn export_animated_glb(
             // X-mirrored CAD axis (-M * axis = (axis.x, -axis.y, -axis.z)) mapped to glTF (x, z, -y)
             hinge_axis_gltf[child] = [axis.x, -axis.z, axis.y];
             queue.push_back(child);
-        }
-    }
-
-    let mut root_children_faces: Vec<usize> = vec![fold_root];
-    for fid in 0..n_faces {
-        if !visited[fid] {
-            root_children_faces.push(fid);
-            bfs_order.push(fid);
         }
     }
 

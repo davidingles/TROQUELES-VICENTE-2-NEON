@@ -372,6 +372,11 @@ impl Document {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }

@@ -4,18 +4,32 @@ Editor CAD nativo para Windows x64, desarrollado en Rust con egui, wgpu y rstar.
 
 ## Uso en Windows
 
-Abre **Troqueles-Vicente-ASTRA.exe**. Necesitas un controlador gráfico compatible con wgpu. El catálogo de fábrica y las texturas de cartón están integrados en el ejecutable. Para conservar tus diseños al moverlo a otro equipo, copia también tus proyectos, las carpetas de datos personales que uses (`assets/user-models`, `estampas`, `modelos`) y los archivos de favoritos y recientes. Usa una carpeta con permiso de escritura.
+Abre **troqueles-vicente-2.exe**. Necesitas un controlador gráfico compatible con wgpu. El catálogo de fábrica y las texturas de cartón están integrados en el ejecutable. Para conservar tus diseños al moverlo a otro equipo, copia también tus proyectos, las carpetas de datos personales que uses (`assets/user-models`, `estampas`, `modelos`) y los archivos de favoritos y recientes. Usa una carpeta con permiso de escritura.
 
 | Acción | Teclas |
 | --- | --- |
-| Abrir SVG, DXF o proyecto JSON | Ctrl+O |
+| Abrir AI, SVG, DXF o proyecto JSON | Ctrl+O |
 | Guardar proyecto editable, con diálogo de destino | Ctrl+S |
 | Seleccionar, mover, acotar | S, G, M |
-| Línea, pluma Bézier, lápiz, texto | L, P, N, A |
+| Línea, lápiz, texto | L, N, A |
+| Centrar la vista en el puntero | P |
+| Alternar entre añadir y quitar de la selección | Espacio |
+| Desplazar la selección en milímetros | Enter, escribe X e Y separados por un espacio y pulsa Enter |
 | Rectángulo, círculo, triángulo o estrella | C repetidamente |
 | Recortar, intersección, extender | T, I, F |
 | Espejo, matriz, encuadrar todo | O, R, Q |
 | Deshacer y rehacer | Ctrl+Z, Ctrl+Y |
+
+## Adobe Illustrator
+
+Abre el archivo **.ai** con **Ctrl+O**. La lectura directa usa la representación PDF con capas que guarda Illustrator. Necesita Python 3 con PyMuPDF en el equipo que importa. Se puede instalar con `python -m pip install pymupdf`. El lector está integrado en el ejecutable y trabaja en local.
+
+- Coloca los trazos técnicos en una capa **TROQUEL**, **TQ** o **Dieline**. Si hay varias mesas o la capa es ambigua, elige la mesa y la capa al abrir. Los textos y las áreas sin trazo de esa capa no se convierten en cuchillas.
+- El CAD convierte los puntos a milímetros y conserva los manejadores de las curvas. Si el diseño distingue tipos de trazo, interpreta los rojos, magentas o discontinuos como hendidos y el resto como cortes. Si no se distinguen, estima los hendidos por geometría. Revisa la clasificación antes de fabricar.
+- Las otras capas visibles se componen en una textura exterior, limitada al entorno del troquel y a 6144 píxeles por lado o al límite de la GPU si es menor. El plano y la textura comparten posición y escala. Con caras cerradas se abre la vista dividida. Si hay bisagras, el visor muestra el plegado a 90°. Si hay varias piezas independientes, por ejemplo una tapa y su fondo, se pliegan por separado en la misma escena.
+- **Capas AI** permite seleccionar las capas de gráfica y volver a leer la última versión guardada del AI sin sustituir el CAD. Si cambió el troquel de origen, vuelve a abrir el diseño. La sincronización es manual y de Illustrator hacia el CAD. El original permanece intacto.
+- Guarda en **.tv2.json** para conservar la textura y los vectores aunque el AI deje de estar disponible. Para actualizar la gráfica tras reabrir el proyecto, selecciona el original cuando se solicite.
+- Si la lectura directa falla, **Leer copia con Illustrator** usa Illustrator instalado en Windows para generar un PDF por capas desde una copia temporal. Comprueba los vínculos a imágenes y las fuentes. Los diseños ya aplanados pueden carecer de trazos o capas recuperables.
 
 ## Proyectos y exportaciones
 
@@ -30,6 +44,8 @@ Para comprobar un plegado, abre un plano con cortes y hendidos, cambia a **2D + 
 La importación DXF respeta las unidades compatibles de `$INSUNITS` y asume milímetros cuando no se especifican. Las curvas se muestrean para operaciones con segmentos. Revisa cotas, escala y clasificación antes de fabricar, especialmente al recibir archivos de otro programa.
 
 ## Compilación y pruebas
+
+La prueba de integración AI genera un diseño temporal y requiere Python 3 con PyMuPDF. Para compilar el ejecutable basta con la cadena de herramientas de Rust.
 
 ```powershell
 cargo test --locked -- --include-ignored

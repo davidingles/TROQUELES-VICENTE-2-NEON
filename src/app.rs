@@ -31,6 +31,7 @@ use crate::viewport_3d::{self, Camera3D};
 
 #[cfg(test)]
 mod tests;
+mod ai;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -104,6 +105,8 @@ pub enum PaintTool {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PhotoLayerSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub illustrator: Option<crate::illustrator::Source>,
     pub orig_w: usize,
     pub orig_h: usize,
     #[serde(with = "crate::project::compressed_pixels")]
@@ -985,6 +988,7 @@ pub struct CadApp {
     pub publish_result: Option<PublishResult>,
     pub publish_error: Option<String>,
     publish_rx: Option<mpsc::Receiver<Result<PublishResult, String>>>,
+    ai: ai::Panel,
     blend_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     pub show_help_modal: bool,
     // Top-left Parametric Dimensions HUD (Ancho / Largo / Alto)
@@ -1235,6 +1239,7 @@ impl Default for CadApp {
             publish_result: None,
             publish_error: None,
             publish_rx: None,
+            ai: ai::Panel::default(),
             blend_rx: None,
             show_help_modal: false,
             param_w_buf: String::new(),
@@ -9249,6 +9254,7 @@ impl CadApp {
     }
 
     fn reset_document_state(&mut self) {
+        self.ai = ai::Panel::default();
         self.selection_offset_input = None;
         self.deselect_mode = false;
         self.spatial = SpatialIndex::default();
@@ -9333,13 +9339,17 @@ impl CadApp {
             .and_then(|n| n.to_str())
             .unwrap_or("archivo")
             .to_string();
+        if ext == "ai" {
+            self.start_ai(ctx, path, None, false);
+            return;
+        }
         let loaded = match ext.as_str() {
             "json" => project::load(&path, ctx.input(|i| i.max_texture_side)),
             "svg" | "dxf" => std::fs::read_to_string(&path)
                 .map_err(|e| format!("Error leyendo archivo: {e}"))
                 .and_then(|text| if ext == "dxf" { io_cad::import_dxf(&text) } else { io_cad::import_svg(&text) })
                 .map(|document| Project { document, workspace: None }),
-            _ => Err("Abre un proyecto JSON o un diseño SVG o DXF.".into()),
+            _ => Err("Abre un proyecto JSON o un diseño AI, SVG o DXF.".into()),
         };
         match loaded {
             Ok(project) => {
@@ -9410,8 +9420,9 @@ impl CadApp {
 
     fn action_open_any(&mut self, ctx: &egui::Context) {
         let Some(path) = self.project_dialog()
-            .set_title("Abrir diseño (SVG / DXF / JSON)")
-            .add_filter("Todos los diseños (SVG, DXF, JSON)", &["svg", "dxf", "json"])
+            .set_title("Abrir diseño (AI / SVG / DXF / JSON)")
+            .add_filter("Todos los diseños (AI, SVG, DXF, JSON)", &["ai", "svg", "dxf", "json"])
+            .add_filter("Adobe Illustrator", &["ai"])
             .add_filter("SVG", &["svg"])
             .add_filter("DXF", &["dxf"])
             .add_filter("Proyecto JSON", &["json"])
@@ -9640,7 +9651,7 @@ public class MapiHelper {{\n\
         if let Some(a) = &self.artwork {
             a.pixels.hash(&mut hash);
             let photo = a.photo.as_ref().map(|p| (
-                &p.name, p.center, p.width_mm, p.height_mm, p.rotation_deg, p.flip_x, p.flip_y,
+                &p.name, p.center, p.width_mm, p.height_mm, p.rotation_deg, p.flip_x, p.flip_y, &p.illustrator,
             ));
             serde_json::to_vec(&(
                 a.center, a.width_mm, a.height_mm, a.rotation_deg, a.flip_x, a.flip_y,
@@ -9948,6 +9959,7 @@ public class MapiHelper {{\n\
             base_pixels: a.base_pixels.clone(),
             board_fill: a.board_fill,
             photo: a.photo.as_ref().map(|ph| PhotoLayerSnapshot {
+                illustrator: ph.illustrator.clone(),
                 orig_w: ph.orig_w,
                 orig_h: ph.orig_h,
                 raw_rgba: ph.raw_rgba.clone(),
@@ -9989,6 +10001,7 @@ public class MapiHelper {{\n\
             let pimg = egui::ColorImage::from_rgba_unmultiplied([ph.orig_w, ph.orig_h], &ph.raw_rgba);
             let ptex = ctx.load_texture(format!("photo_{}", ph.name), pimg, egui::TextureOptions::LINEAR);
             renderer_2d::PhotoLayer {
+                illustrator: ph.illustrator,
                 texture: ptex,
                 orig_w: ph.orig_w,
                 orig_h: ph.orig_h,
@@ -11812,6 +11825,7 @@ public class MapiHelper {{\n\
         let pimg = egui::ColorImage::from_rgba_unmultiplied([orig_w, orig_h], &raw_vec);
         let ptex = ctx.load_texture(format!("photo_{name}"), pimg, egui::TextureOptions::LINEAR);
         let new_photo = renderer_2d::PhotoLayer {
+            illustrator: None,
             texture: ptex,
             orig_w,
             orig_h,
@@ -13626,7 +13640,7 @@ public class MapiHelper {{\n\
                             ),
                             (
                                 "Exportación 1:1 mm, PDF y Recientes",
-                                "Ctrl+S guarda el proyecto editable (.tv2.json) con plegado y gráfica. Ctrl+O abre proyectos, SVG y DXF. Exporta en SVG o DXF 1:1, PDF, GLB, OBJ y Blender. Usa ↑↓, Tab y Enter en Guardar y Recientes.",
+                                "Ctrl+S guarda el proyecto editable (.tv2.json) con plegado y gráfica. Ctrl+O abre proyectos, AI, SVG y DXF. Exporta en SVG o DXF 1:1, PDF, GLB, OBJ y Blender. Usa ↑↓, Tab y Enter en Guardar y Recientes.",
                             ),
                         ];
 
@@ -13892,6 +13906,7 @@ impl eframe::App for CadApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.confirm_replace() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        self.poll_ai(ctx);
         let previous_view = self.view_mode;
         let update_start = Instant::now();
         let dt_ms = (update_start - self.last_frame_time).as_secs_f32() * 1000.0;
@@ -14237,6 +14252,7 @@ impl eframe::App for CadApp {
                                                     .unwrap_or("FILE")
                                                     .to_ascii_uppercase();
                                                 let badge_col = match ext.as_str() {
+                                                    "AI" => Color32::from_rgb(0xf5, 0x9e, 0x0b),
                                                     "SVG" => Color32::from_rgb(0x02, 0x84, 0xc7),
                                                     "DXF" => Color32::from_rgb(0xd9, 0x77, 0x06),
                                                     "PDF" => Color32::from_rgb(0xe1, 0x1d, 0x48),
@@ -14362,7 +14378,7 @@ impl eframe::App for CadApp {
                         p.rect_filled(rect, 5.0, if hovered { btn_hover } else { btn_bg });
                         p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, if hovered { yellow_ico } else { btn_border }), egui::StrokeKind::Inside);
                         icons::draw_folder_icon(p, rect.shrink(3.0), yellow_ico);
-                        if resp.on_hover_text("Abrir diseño (Ctrl+O) · SVG, DXF, JSON").clicked() {
+                        if resp.on_hover_text("Abrir diseño (Ctrl+O) · AI, SVG, DXF, JSON").clicked() {
                             self.action_open_any(ctx);
                         }
                     }
@@ -14752,6 +14768,12 @@ impl eframe::App for CadApp {
                                 self.cam_3d.auto_fitted = false;
                             }
                         }
+                    }
+
+                    if self.ai_source().is_some() && ui.button("Capas AI")
+                        .on_hover_text("Elegir capas visibles y actualizar la gráfica desde Illustrator").clicked()
+                    {
+                        self.ai.layers = self.ai_source().cloned();
                     }
 
                     // Imagen overlay controls (only shown when an artwork image is loaded)
@@ -17489,6 +17511,11 @@ impl eframe::App for CadApp {
                             }
                         }
                         Tool::Texture => {
+                            if self.ai_source().is_some()
+                                && opt_action_btn(ui, "Capas AI", Color32::from_rgb(0x02, 0x84, 0xc7))
+                            {
+                                self.ai.layers = self.ai_source().cloned();
+                            }
                             // 1. Añadir imagen (se coloca DEBAJO de lo dibujado, sin borrarlo y sin abrir el 3D)
                             if opt_action_btn(ui, "Añadir imagen", Color32::from_rgb(0x7c, 0x3a, 0xed)) {
                                 self.action_load_artwork(ctx);
@@ -21263,6 +21290,7 @@ impl eframe::App for CadApp {
                 }
             });
 
+        self.show_ai_windows(ctx);
         self.show_fase4_modals(ctx);
         self.show_part_options_window(ctx);
 

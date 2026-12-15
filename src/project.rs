@@ -89,6 +89,10 @@ fn validate_workspace(state: &Workspace, max_side: usize) -> Result<(), String> 
             || art.height_mm <= 0.0
             || art.photo.as_ref().is_some_and(|p| {
                 !valid(p.orig_w, p.orig_h, &p.raw_rgba) || p.width_mm <= 0.0 || p.height_mm <= 0.0
+                    || p.illustrator.as_ref().is_some_and(|s| {
+                        s.die >= s.names.len() || s.names.len() != s.visible.len()
+                            || s.visible[s.die] || s.geometry.is_empty()
+                    })
             })
         {
             return Err("La textura del proyecto está dañada o excede el tamaño admitido.".into());

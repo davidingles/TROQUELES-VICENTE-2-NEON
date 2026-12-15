@@ -498,6 +498,7 @@ impl PaintItem {
 /// and under the dieline vectors.
 #[derive(Clone)]
 pub struct PhotoLayer {
+    pub illustrator: Option<crate::illustrator::Source>,
     pub texture: egui::TextureHandle,
     pub orig_w: usize,
     pub orig_h: usize,
@@ -3504,6 +3505,7 @@ mod tests {
             egui::TextureOptions::LINEAR,
         );
         let photo_2x1 = PhotoLayer {
+            illustrator: None,
             texture: tex_2x1,
             orig_w: 2,
             orig_h: 1,
@@ -3533,6 +3535,7 @@ mod tests {
             egui::TextureOptions::LINEAR,
         );
         let photo = PhotoLayer {
+            illustrator: None,
             texture: hi_tex,
             orig_w: pw,
             orig_h: ph,
